@@ -2,14 +2,55 @@ package com.example.service.scanner
 
 import com.example.domain.model.NormalizedPoint
 import com.example.domain.model.QuadPoints
-import kotlin.math.acos
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
+data class ScoredQuadCandidate(
+    val quad: QuadPoints,
+    val score: Double,
+    val area: Float = QuadGeometry.quadArea(quad)
+)
+
 object QuadGeometry {
+
+    /**
+     * Filters degenerate/invalid candidates and suppresses smaller quads nested inside a larger
+     * valid outer quadrilateral (e.g., tables, graphics, or text boxes inside a document page).
+     */
+    fun selectBestOuterCandidate(
+        candidates: List<ScoredQuadCandidate>,
+        minScore: Double = 0.30
+    ): ScoredQuadCandidate? {
+        val valid = candidates.filter { candidate ->
+            candidate.score >= minScore &&
+                validateDocumentQuad(candidate.quad, minAreaFraction = 0.05f, maxAreaFraction = 0.97f)
+        }
+        if (valid.isEmpty()) return null
+
+        // Sort largest-first among solid candidates to identify true outer document boundaries
+        val sortedByArea = valid.sortedByDescending { it.area }
+
+        val adjusted = valid.map { candidate ->
+            val enclosingOuter = sortedByArea.firstOrNull { outer ->
+                outer !== candidate &&
+                    outer.score >= minScore &&
+                    outer.area > candidate.area * 1.28f &&
+                    containsQuad(outer.quad, candidate.quad)
+            }
+            if (enclosingOuter != null) {
+                // Heavily penalize inner boxes contained within a valid outer paper quad
+                candidate.copy(score = candidate.score * 0.35)
+            } else {
+                candidate
+            }
+        }
+
+        return adjusted.maxByOrNull { it.score }?.takeIf { it.score >= minScore }
+    }
 
     /**
      * Orders 4 arbitrary normalized points clockwise around their centroid, then shifts cyclically
@@ -193,15 +234,15 @@ object QuadGeometry {
                 val visibleWidthFraction = previewAspect / imageAspect
                 val offset = (1f - visibleWidthFraction) * 0.5f
                 NormalizedPoint(
-                    x = ((pt.x - offset) / visibleWidthFraction).coerceIn(0f, 1f),
-                    y = pt.y.coerceIn(0f, 1f)
+                    x = ((pt.x - offset) / visibleWidthFraction).coerceIn(-0.25f, 1.25f),
+                    y = pt.y.coerceIn(-0.25f, 1.25f)
                 )
             } else {
                 val visibleHeightFraction = imageAspect / previewAspect
                 val offset = (1f - visibleHeightFraction) * 0.5f
                 NormalizedPoint(
-                    x = pt.x.coerceIn(0f, 1f),
-                    y = ((pt.y - offset) / visibleHeightFraction).coerceIn(0f, 1f)
+                    x = pt.x.coerceIn(-0.25f, 1.25f),
+                    y = ((pt.y - offset) / visibleHeightFraction).coerceIn(-0.25f, 1.25f)
                 )
             }
         }
@@ -212,6 +253,45 @@ object QuadGeometry {
             bottomRight = mapPt(quad.bottomRight),
             bottomLeft = mapPt(quad.bottomLeft)
         )
+    }
+
+    /**
+     * Mirrors a quad horizontally (x -> 1 - x) while preserving (TL, TR, BR, BL) winding order.
+     * Used to align unmirrored sensor coordinates with a mirrored front-camera PreviewView.
+     */
+    fun mirrorHorizontally(quad: QuadPoints): QuadPoints {
+        fun flip(p: NormalizedPoint) = NormalizedPoint(x = 1f - p.x, y = p.y)
+        return QuadPoints(
+            topLeft = flip(quad.topRight),
+            topRight = flip(quad.topLeft),
+            bottomRight = flip(quad.bottomLeft),
+            bottomLeft = flip(quad.bottomRight)
+        )
+    }
+
+    /**
+     * Returns true when [inner] is significantly smaller than [outer] and sits inside [outer]'s boundary,
+     * indicating [inner] is likely an inner graphic, photo, or text box inside a larger document.
+     */
+    fun containsQuad(outer: QuadPoints, inner: QuadPoints): Boolean {
+        val outerPts = listOf(outer.topLeft, outer.topRight, outer.bottomRight, outer.bottomLeft)
+        val innerPts = listOf(inner.topLeft, inner.topRight, inner.bottomRight, inner.bottomLeft)
+        val outerArea = polygonArea(outerPts)
+        val innerArea = polygonArea(innerPts)
+        if (outerArea <= 1e-4f || innerArea >= outerArea * 0.78f) return false
+
+        val centroid = NormalizedPoint(
+            x = innerPts.sumOf { it.x.toDouble() }.toFloat() / 4f,
+            y = innerPts.sumOf { it.y.toDouble() }.toFloat() / 4f
+        )
+        if (!isPointInConvexQuad(centroid, outerPts)) return false
+
+        val cornersInside = innerPts.count { isPointInConvexQuad(it, outerPts, margin = 0.01f) }
+        return cornersInside >= 3
+    }
+
+    fun quadArea(quad: QuadPoints): Float {
+        return polygonArea(listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft))
     }
 
     fun polygonArea(pts: List<NormalizedPoint>): Float {
@@ -232,6 +312,24 @@ object QuadGeometry {
         val maxY = maxOf(quad.topLeft.y, quad.topRight.y, quad.bottomRight.y, quad.bottomLeft.y)
         val bboxArea = ((maxX - minX) * (maxY - minY)).coerceAtLeast(1e-4f)
         return (area / bboxArea).coerceIn(0f, 1f)
+    }
+
+    private fun isPointInConvexQuad(
+        pt: NormalizedPoint,
+        quadPts: List<NormalizedPoint>,
+        margin: Float = 0f
+    ): Boolean {
+        var hasPos = false
+        var hasNeg = false
+        for (i in 0 until 4) {
+            val a = quadPts[i]
+            val b = quadPts[(i + 1) % 4]
+            val cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x)
+            if (cross > margin) hasPos = true
+            if (cross < -margin) hasNeg = true
+            if (hasPos && hasNeg) return false
+        }
+        return true
     }
 
     private fun isConvexAndNonCrossing(pts: List<NormalizedPoint>): Boolean {

@@ -179,9 +179,16 @@ class ScanSessionViewModel(
             nowMs = nowMs
         )
         _uiState.update { state ->
+            val nextImageQuad = when {
+                update.smoothedQuad == null -> null
+                update.wasOutlierRejected -> state.liveImageQuad
+                result.imageQuad == null -> state.liveImageQuad
+                state.liveImageQuad == null -> result.imageQuad
+                else -> QuadGeometry.lerpQuad(state.liveImageQuad, result.imageQuad, alpha = 0.28f)
+            }
             state.copy(
                 livePreviewQuad = update.smoothedQuad,
-                liveImageQuad = if (update.smoothedQuad != null) result.imageQuad ?: state.liveImageQuad else null,
+                liveImageQuad = nextImageQuad,
                 detectionQuality = update.qualityState,
                 stabilityProgress = update.stabilityProgress,
                 autoCaptureTrigger = if (update.shouldAutoCapture) {

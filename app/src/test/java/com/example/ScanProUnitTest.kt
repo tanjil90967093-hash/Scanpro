@@ -13,6 +13,7 @@ import com.example.domain.model.ScannedDocument
 import com.example.service.scanner.DetectionQualityState
 import com.example.service.scanner.DocumentStabilityTracker
 import com.example.service.scanner.QuadGeometry
+import com.example.service.scanner.ScoredQuadCandidate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -118,7 +119,8 @@ class ScanProUnitTest {
             minSharpnessVariance = 35.0,
             maxStableDelta = 0.03f,
             requiredStableMs = 1000L,
-            captureCooldownMs = 2000L
+            captureCooldownMs = 2000L,
+            requiredStableFrames = 3
         )
         val steadyQuad = QuadPoints(
             topLeft = NormalizedPoint(0.12f, 0.14f),
@@ -137,7 +139,7 @@ class ScanProUnitTest {
         assertEquals(DetectionQualityState.BLURRY, blurry.qualityState)
         assertFalse(blurry.shouldAutoCapture)
 
-        // Steady clear sequence builds stability and triggers auto capture after 1000ms
+        // Steady clear sequence builds stability and triggers auto capture after 3 frames & 1000ms
         val firstSteady = tracker.update(steadyQuad, brightness = 130.0, sharpnessVariance = 95.0, autoCaptureEnabled = true, nowMs = 3000L)
         assertEquals(DetectionQualityState.ALIGNING, firstSteady.qualityState)
         assertFalse(firstSteady.shouldAutoCapture)
@@ -166,7 +168,8 @@ class ScanProUnitTest {
             minSharpnessVariance = 35.0,
             maxStableDelta = 0.03f,
             requiredStableMs = 500L,
-            captureCooldownMs = 2000L
+            captureCooldownMs = 2000L,
+            requiredStableFrames = 2
         )
         val steadyQuad = QuadPoints(
             topLeft = NormalizedPoint(0.15f, 0.15f),
@@ -260,5 +263,100 @@ class ScanProUnitTest {
         assertEquals(inset.topLeft.y + 0.08f, movedTop.topLeft.y, 0.0001f)
         assertEquals(inset.topRight.y + 0.08f, movedTop.topRight.y, 0.0001f)
         assertEquals(inset.bottomLeft.y, movedTop.bottomLeft.y, 0.0001f)
+    }
+
+    @Test
+    fun quadGeometry_selectBestOuterCandidateSuppressesNestedInnerBox() {
+        val outerPaper = QuadPoints(
+            topLeft = NormalizedPoint(0.10f, 0.10f),
+            topRight = NormalizedPoint(0.90f, 0.10f),
+            bottomRight = NormalizedPoint(0.90f, 0.90f),
+            bottomLeft = NormalizedPoint(0.10f, 0.90f)
+        )
+        val innerGraphicBox = QuadPoints(
+            topLeft = NormalizedPoint(0.24f, 0.28f),
+            topRight = NormalizedPoint(0.76f, 0.28f),
+            bottomRight = NormalizedPoint(0.76f, 0.58f),
+            bottomLeft = NormalizedPoint(0.24f, 0.58f)
+        )
+        val winner = QuadGeometry.selectBestOuterCandidate(
+            listOf(
+                ScoredQuadCandidate(innerGraphicBox, score = 0.85),
+                ScoredQuadCandidate(outerPaper, score = 0.62)
+            )
+        )
+        assertNotNull(winner)
+        assertEquals(outerPaper, winner!!.quad)
+    }
+
+    @Test
+    fun quadGeometry_mirrorHorizontallyPreservesCornerOrder() {
+        val quad = QuadPoints(
+            topLeft = NormalizedPoint(0.15f, 0.20f),
+            topRight = NormalizedPoint(0.75f, 0.22f),
+            bottomRight = NormalizedPoint(0.80f, 0.85f),
+            bottomLeft = NormalizedPoint(0.18f, 0.82f)
+        )
+        val mirrored = QuadGeometry.mirrorHorizontally(quad)
+        assertEquals(0.25f, mirrored.topLeft.x, 0.0001f)
+        assertEquals(0.85f, mirrored.topRight.x, 0.0001f)
+        assertEquals(0.82f, mirrored.bottomRight.x, 0.0001f)
+        assertEquals(0.20f, mirrored.bottomLeft.x, 0.0001f)
+        assertTrue(QuadGeometry.validateDocumentQuad(mirrored))
+    }
+
+    @Test
+    fun stabilityTracker_rejectsSingleFrameOutliersAppliesEmaAndRequiresNConsecutiveFrames() {
+        val tracker = DocumentStabilityTracker(
+            minBrightness = 40.0,
+            minSharpnessVariance = 35.0,
+            maxStableDelta = 0.03f,
+            requiredStableMs = 400L,
+            captureCooldownMs = 2000L,
+            emaAlpha = 0.30f,
+            outlierJumpThreshold = 0.14f,
+            outlierConfirmationFrames = 3,
+            requiredStableFrames = 5
+        )
+        val outer = QuadPoints(
+            topLeft = NormalizedPoint(0.10f, 0.12f),
+            topRight = NormalizedPoint(0.90f, 0.12f),
+            bottomRight = NormalizedPoint(0.90f, 0.88f),
+            bottomLeft = NormalizedPoint(0.10f, 0.88f)
+        )
+        val slightShift = QuadPoints(
+            topLeft = NormalizedPoint(0.12f, 0.14f),
+            topRight = NormalizedPoint(0.92f, 0.14f),
+            bottomRight = NormalizedPoint(0.92f, 0.90f),
+            bottomLeft = NormalizedPoint(0.12f, 0.90f)
+        )
+        val innerOutlier = QuadPoints(
+            topLeft = NormalizedPoint(0.30f, 0.30f),
+            topRight = NormalizedPoint(0.70f, 0.30f),
+            bottomRight = NormalizedPoint(0.70f, 0.60f),
+            bottomLeft = NormalizedPoint(0.30f, 0.60f)
+        )
+
+        // Frame 1: initializes smoothed quad
+        val f1 = tracker.update(outer, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1000L)
+        assertEquals(1, f1.consecutiveStableFrames)
+
+        // Frame 2: EMA moves 30% toward slightShift (0.10 -> 0.106) instead of snapping to 0.12
+        val f2 = tracker.update(slightShift, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1120L)
+        assertEquals(0.106f, f2.smoothedQuad!!.topLeft.x, 0.0005f)
+        assertEquals(2, f2.consecutiveStableFrames)
+
+        // Frame 3: single-frame inner-box outlier is rejected and does NOT pull smoothedQuad
+        val outlierUpdate = tracker.update(innerOutlier, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1240L)
+        assertTrue(outlierUpdate.wasOutlierRejected)
+        assertEquals(0.106f, outlierUpdate.smoothedQuad!!.topLeft.x, 0.0005f)
+
+        // Frames 4..7: 4 more steady frames reach N=5 consecutive stable frames & lock
+        tracker.update(slightShift, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1360L)
+        tracker.update(slightShift, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1480L)
+        tracker.update(slightShift, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1600L)
+        val locked = tracker.update(slightShift, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1720L)
+        assertEquals(DetectionQualityState.LOCKED, locked.qualityState)
+        assertTrue(locked.shouldAutoCapture)
     }
 }

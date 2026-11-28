@@ -19,6 +19,9 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -102,7 +105,9 @@ import com.example.service.scanner.OpenCvInitializer
 import com.example.ui.theme.ScanLaserGlow
 import com.example.ui.viewmodel.FlashOption
 import com.example.ui.viewmodel.ScanSessionViewModel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -762,12 +767,40 @@ private fun ScannerOverlayCanvas(
     focusPoint: Offset?,
     modifier: Modifier = Modifier
 ) {
+    // 8 normalized scalar Animatables (tlX, tlY, trX, trY, brX, brY, blX, blY) for 60fps glide
+    val animCoords = remember { List(8) { Animatable(0f) } }
+    var hasInitializedAnim by remember { mutableStateOf(false) }
+
+    LaunchedEffect(detectedQuad) {
+        if (detectedQuad == null) {
+            hasInitializedAnim = false
+            return@LaunchedEffect
+        }
+        val targets = listOf(
+            detectedQuad.topLeft.x, detectedQuad.topLeft.y,
+            detectedQuad.topRight.x, detectedQuad.topRight.y,
+            detectedQuad.bottomRight.x, detectedQuad.bottomRight.y,
+            detectedQuad.bottomLeft.x, detectedQuad.bottomLeft.y
+        )
+        if (!hasInitializedAnim) {
+            // Snap on initial appearance so the polygon does not sweep in from (0, 0)
+            targets.forEachIndexed { idx, value -> animCoords[idx].snapTo(value) }
+            hasInitializedAnim = true
+        } else {
+            val spec = tween<Float>(durationMillis = 90, easing = LinearOutSlowInEasing)
+            coroutineScope {
+                targets.forEachIndexed { idx, value ->
+                    launch { animCoords[idx].animateTo(value, spec) }
+                }
+            }
+        }
+    }
+
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
 
-        // Only draw quadrilateral when OpenCV actually detects a valid paper contour
-        if (detectedQuad != null) {
+        if (detectedQuad != null && hasInitializedAnim) {
             val outlineColor = when (qualityState) {
                 DetectionQualityState.STABILIZING,
                 DetectionQualityState.LOCKED -> ScanLaserGlow
@@ -776,10 +809,10 @@ private fun ScannerOverlayCanvas(
                 else -> Color(0xFF6EE7B7)
             }
 
-            val p0 = Offset(detectedQuad.topLeft.x * w, detectedQuad.topLeft.y * h)
-            val p1 = Offset(detectedQuad.topRight.x * w, detectedQuad.topRight.y * h)
-            val p2 = Offset(detectedQuad.bottomRight.x * w, detectedQuad.bottomRight.y * h)
-            val p3 = Offset(detectedQuad.bottomLeft.x * w, detectedQuad.bottomLeft.y * h)
+            val p0 = Offset(animCoords[0].value * w, animCoords[1].value * h)
+            val p1 = Offset(animCoords[2].value * w, animCoords[3].value * h)
+            val p2 = Offset(animCoords[4].value * w, animCoords[5].value * h)
+            val p3 = Offset(animCoords[6].value * w, animCoords[7].value * h)
 
             val path = Path().apply {
                 moveTo(p0.x, p0.y)
@@ -790,7 +823,7 @@ private fun ScannerOverlayCanvas(
             }
             drawPath(
                 path = path,
-                color = outlineColor.copy(alpha = 0.16f)
+                color = outlineColor.copy(alpha = if (qualityState == DetectionQualityState.LOCKED) 0.22f else 0.14f)
             )
             drawPath(
                 path = path,

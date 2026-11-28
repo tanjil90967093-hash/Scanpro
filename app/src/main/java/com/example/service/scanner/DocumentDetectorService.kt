@@ -68,11 +68,6 @@ data class QuadDetection(
     val confidence: Float
 )
 
-private data class ScoredQuad(
-    val quad: QuadPoints,
-    val score: Double
-)
-
 class DocumentDetectorService {
 
     companion object {
@@ -106,28 +101,31 @@ class DocumentDetectorService {
 
         var croppedMat: Mat? = null
         var rotatedMat: Mat? = null
-        var flippedMat: Mat? = null
         try {
+            // 1. Crop to ImageAnalysis ViewPort rect (in unrotated buffer coordinates)
             croppedMat = cropToValidRect(rawMat, imageProxy.cropRect)
+            // 2. Rotate into upright display orientation (matching EXIF/sensor rotationDegrees)
             rotatedMat = rotateGrayMat(croppedMat, imageProxy.imageInfo.rotationDegrees)
-            val orientedMat = if (isFrontCamera) {
-                flippedMat = Mat()
-                Core.flip(rotatedMat, flippedMat, 1)
-                flippedMat
-            } else {
-                rotatedMat
-            }
 
-            val brightness = Core.mean(orientedMat).`val`[0]
-            val sharpness = computeLaplacianVariance(orientedMat)
-            val imageQuad = detectBestScoredQuadFromGrayMat(orientedMat, scanMode)
+            val brightness = Core.mean(rotatedMat).`val`[0]
+            val sharpness = computeLaplacianVariance(rotatedMat)
+
+            // Keep imageQuad in unmirrored upright sensor space so it matches ImageCapture JPEGs
+            val imageQuad = detectBestScoredQuadFromGrayMat(rotatedMat, scanMode)
                 ?.takeIf { it.score >= MIN_CONFIDENCE_THRESHOLD }
                 ?.quad
+
+            // Mirror horizontally ONLY for preview overlay when using front camera, then apply FILL_CENTER crop
             val previewQuad = imageQuad?.let { quad ->
+                val displayOrientedQuad = if (isFrontCamera) {
+                    QuadGeometry.mirrorHorizontally(quad)
+                } else {
+                    quad
+                }
                 QuadGeometry.mapImageQuadToPreviewFillCenter(
-                    quad = quad,
-                    imageWidth = orientedMat.cols(),
-                    imageHeight = orientedMat.rows(),
+                    quad = displayOrientedQuad,
+                    imageWidth = rotatedMat.cols(),
+                    imageHeight = rotatedMat.rows(),
                     previewWidth = previewWidth,
                     previewHeight = previewHeight
                 )
@@ -143,7 +141,6 @@ class DocumentDetectorService {
             Log.w(TAG, "analyzeCameraFrame failed safely", t)
             return FrameDetectionResult(null, null, 128.0, 100.0)
         } finally {
-            flippedMat?.release()
             if (rotatedMat != null && rotatedMat !== croppedMat) rotatedMat.release()
             if (croppedMat != null && croppedMat !== rawMat) croppedMat.release()
             rawMat.release()
@@ -183,13 +180,13 @@ class DocumentDetectorService {
             Utils.bitmapToMat(prepared, rgba)
             Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
 
-            // 1. Primary luminance multi-pass detection (fast path when high-confidence quad found)
+            // 1. Primary luminance multi-pass detection (fast path only when a large outer quad is rock-solid)
             val grayBest = detectBestScoredQuadFromGrayMat(gray, scanMode)
-            if (grayBest != null && grayBest.score >= 0.72) {
+            if (grayBest != null && grayBest.score >= 0.76 && grayBest.area >= 0.32f) {
                 return QuadDetection(grayBest.quad, grayBest.score.toFloat().coerceIn(0f, 1f))
             }
 
-            val candidates = mutableListOf<ScoredQuad>()
+            val candidates = mutableListOf<ScoredQuadCandidate>()
             if (grayBest != null) candidates += grayBest
 
             // 2. HSV Saturation channel (isolates white/neutral paper on colored or wooden desks)
@@ -199,15 +196,16 @@ class DocumentDetectorService {
             detectBestScoredQuadFromGrayMat(saturation, scanMode)?.let { candidates += it }
 
             // 3. Lab color-distance from desk border (handles low luminance contrast on warm wood/stone)
-            val currentBest = candidates.maxByOrNull { it.score }
-            if (currentBest == null || currentBest.score < 0.60) {
+            val currentBest = QuadGeometry.selectBestOuterCandidate(candidates, MIN_CONFIDENCE_THRESHOLD)
+            if (currentBest == null || currentBest.score < 0.62 || currentBest.area < 0.25f) {
                 Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
                 if (computeLabBorderDistanceMap(lab, borderDistMap)) {
                     detectBestScoredQuadFromGrayMat(borderDistMap, scanMode)?.let { candidates += it }
                 }
             }
 
-            val winner = candidates.maxByOrNull { it.score } ?: return null
+            val winner = QuadGeometry.selectBestOuterCandidate(candidates, MIN_CONFIDENCE_THRESHOLD)
+                ?: return null
             return QuadDetection(
                 quad = winner.quad,
                 confidence = winner.score.toFloat().coerceIn(0f, 1f)
@@ -486,7 +484,7 @@ class DocumentDetectorService {
         }
     }
 
-    private fun detectBestScoredQuadFromGrayMat(gray: Mat, scanMode: ScanMode): ScoredQuad? {
+    private fun detectBestScoredQuadFromGrayMat(gray: Mat, scanMode: ScanMode): ScoredQuadCandidate? {
         val maxDim = DETECTION_MAX_DIM.toDouble()
         val scale = min(maxDim / max(gray.cols(), gray.rows()), 1.0)
         val resized = Mat()
@@ -537,11 +535,11 @@ class DocumentDetectorService {
             Core.magnitude(gradX, gradY, gradMag)
             val gradReference = estimateGradientReference(gradMag)
 
-            val candidates = mutableListOf<ScoredQuad>()
+            val candidates = mutableListOf<ScoredQuadCandidate>()
             val minAreaFrac = when (scanMode) {
-                ScanMode.ID_CARD, ScanMode.PASSPORT -> 0.05f
-                ScanMode.RECEIPT -> 0.05f
-                ScanMode.DOCUMENT -> 0.07f
+                ScanMode.ID_CARD, ScanMode.PASSPORT -> 0.06f
+                ScanMode.RECEIPT -> 0.06f
+                ScanMode.DOCUMENT -> 0.11f
             }
 
             // Pass 1A: Dynamic Otsu-guided Canny (standard contrast)
@@ -558,8 +556,9 @@ class DocumentDetectorService {
             Imgproc.dilate(edges, edges, dilateKernel)
             collectQuadsFromBinary(edges, w, h, gradMag, gradReference, minAreaFrac, candidates)
 
-            val topPass1 = candidates.maxByOrNull { it.score }
-            if (topPass1 != null && topPass1.score >= 0.72) {
+            // Only early-return if we already found a large, rock-solid outer document boundary
+            val topPass1 = QuadGeometry.selectBestOuterCandidate(candidates, MIN_CONFIDENCE_THRESHOLD)
+            if (topPass1 != null && topPass1.score >= 0.76 && topPass1.area >= 0.32f) {
                 return topPass1
             }
 
@@ -619,14 +618,14 @@ class DocumentDetectorService {
             )
 
             // Pass 5: Hough line intersection fallback when corners are occluded or edges broken
-            val currentBest = candidates.maxByOrNull { it.score }
+            val currentBest = QuadGeometry.selectBestOuterCandidate(candidates, MIN_CONFIDENCE_THRESHOLD)
             if (currentBest == null || currentBest.score < 0.45) {
                 Imgproc.Canny(claheBlur, edges, 36.0, 110.0)
                 detectQuadViaHoughLines(edges, w, h, gradMag, gradReference, minAreaFrac)
                     ?.let { candidates += it }
             }
 
-            return candidates.maxByOrNull { it.score }
+            return QuadGeometry.selectBestOuterCandidate(candidates, MIN_CONFIDENCE_THRESHOLD)
         } finally {
             resized.release()
             smoothed.release()
@@ -654,7 +653,7 @@ class DocumentDetectorService {
         gradMag: Mat,
         gradReference: Double,
         minAreaFraction: Float,
-        outCandidates: MutableList<ScoredQuad>,
+        outCandidates: MutableList<ScoredQuadCandidate>,
         padBorder: Boolean = false
     ) {
         val contours = ArrayList<MatOfPoint>()
@@ -691,7 +690,7 @@ class DocumentDetectorService {
 
                 val score = scoreQuadCandidate(candidateQuad, gradMag, gradReference, width, height)
                 if (score > 0.0) {
-                    outCandidates += ScoredQuad(candidateQuad, score)
+                    outCandidates += ScoredQuadCandidate(candidateQuad, score)
                 }
             }
         } finally {
@@ -812,7 +811,7 @@ class DocumentDetectorService {
         gradMag: Mat,
         gradReference: Double,
         minAreaFraction: Float
-    ): ScoredQuad? {
+    ): ScoredQuadCandidate? {
         val lines = Mat()
         try {
             val minLen = min(width, height) * 0.16
@@ -874,7 +873,7 @@ class DocumentDetectorService {
                 return null
             }
             val score = scoreQuadCandidate(ordered, gradMag, gradReference, width, height)
-            return if (score > 0.0) ScoredQuad(ordered, score) else null
+            return if (score > 0.0) ScoredQuadCandidate(ordered, score) else null
         } finally {
             lines.release()
         }
@@ -933,14 +932,15 @@ class DocumentDetectorService {
         val avgEdgeNorm = (edgeStrengthSum / 4.0 / gradReference).coerceIn(0.0, 1.0)
         val sideCoverage = strongSides / 4.0
         val rectangularity = QuadGeometry.minAspectRectangularity(quad).toDouble()
+        // Monotonically reward larger valid outer document quadrilaterals over small inner graphic/text boxes
         val areaScore = when {
-            area in 0.14..0.86 -> 1.0
-            area < 0.14 -> (area / 0.14).coerceIn(0.35, 1.0)
+            area < 0.25 -> (area / 0.25) * 0.55
+            area in 0.25..0.86 -> 0.55 + 0.45 * ((area - 0.25) / 0.61)
             else -> ((0.99 - area) / 0.13).coerceIn(0.35, 1.0)
         }
         val borderPenalty = if (borderCorners >= 3) borderCorners * 0.08 else borderCorners * 0.03
 
-        return (0.42 * avgEdgeNorm + 0.24 * sideCoverage + 0.18 * areaScore + 0.16 * rectangularity - borderPenalty)
+        return (0.33 * avgEdgeNorm + 0.24 * sideCoverage + 0.28 * areaScore + 0.15 * rectangularity - borderPenalty)
             .coerceAtLeast(0.0)
     }
 
