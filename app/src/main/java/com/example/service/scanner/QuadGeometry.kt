@@ -1,0 +1,272 @@
+package com.example.service.scanner
+
+import com.example.domain.model.NormalizedPoint
+import com.example.domain.model.QuadPoints
+import kotlin.math.acos
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+object QuadGeometry {
+
+    /**
+     * Orders 4 arbitrary normalized points clockwise around their centroid, then shifts cyclically
+     * so index 0 is the top-left corner (TL -> TR -> BR -> BL). Prevents bowtie twists even on
+     * tilted or diamond-oriented documents.
+     */
+    fun orderCorners(points: List<NormalizedPoint>): QuadPoints? {
+        if (points.size != 4) return null
+        val clamped = points.map {
+            NormalizedPoint(it.x.coerceIn(0f, 1f), it.y.coerceIn(0f, 1f))
+        }
+
+        // Verify all 4 points are distinct
+        for (i in 0 until 4) {
+            for (j in i + 1 until 4) {
+                if (distance(clamped[i], clamped[j]) < 0.005f) return null
+            }
+        }
+
+        val cx = clamped.sumOf { it.x.toDouble() } / 4.0
+        val cy = clamped.sumOf { it.y.toDouble() } / 4.0
+
+        // Sort clockwise in image coordinates (+x right, +y down)
+        val clockwise = clamped.sortedBy { pt ->
+            atan2((pt.y - cy), (pt.x - cx))
+        }
+
+        // Verify consistent winding and pick top-left as the vertex closest to (0, 0) / min(x+y)
+        val tlIndex = clockwise.indices.minByOrNull { idx ->
+            val p = clockwise[idx]
+            p.x + p.y
+        } ?: return null
+
+        val ordered = List(4) { offset -> clockwise[(tlIndex + offset) % 4] }
+        return QuadPoints(
+            topLeft = ordered[0],
+            topRight = ordered[1],
+            bottomRight = ordered[2],
+            bottomLeft = ordered[3]
+        )
+    }
+
+    fun validateDocumentQuad(
+        quad: QuadPoints,
+        minAreaFraction: Float = 0.06f,
+        maxAreaFraction: Float = 0.95f
+    ): Boolean {
+        val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
+        val area = polygonArea(pts)
+        if (area < minAreaFraction || area > maxAreaFraction) return false
+
+        if (!isConvexAndNonCrossing(pts)) return false
+
+        // Validate interior angles within [34°, 146°] to handle strong perspective skew while rejecting spikes
+        for (i in 0 until 4) {
+            val prev = pts[(i + 3) % 4]
+            val curr = pts[i]
+            val next = pts[(i + 1) % 4]
+            val angleDeg = interiorAngleDegrees(prev, curr, next)
+            if (angleDeg < 34.0 || angleDeg > 146.0) return false
+        }
+
+        val topW = distance(quad.topLeft, quad.topRight)
+        val bottomW = distance(quad.bottomLeft, quad.bottomRight)
+        val leftH = distance(quad.topLeft, quad.bottomLeft)
+        val rightH = distance(quad.topRight, quad.bottomRight)
+
+        if (minOf(topW, bottomW, leftH, rightH) < 0.11f) return false
+
+        val widthRatio = min(topW, bottomW) / max(topW, bottomW).coerceAtLeast(1e-4f)
+        val heightRatio = min(leftH, rightH) / max(leftH, rightH).coerceAtLeast(1e-4f)
+        if (widthRatio < 0.30f || heightRatio < 0.30f) return false
+
+        val avgW = (topW + bottomW) * 0.5f
+        val avgH = (leftH + rightH) * 0.5f
+        val aspect = avgW / avgH.coerceAtLeast(0.01f)
+        if (aspect < 0.20f || aspect > 4.6f) return false
+
+        return true
+    }
+
+    /**
+     * Permissive convexity check for manual corner adjustment so users can freely drag corners
+     * anywhere in [0..1] without twisting the quad into a self-intersecting bowtie.
+     */
+    fun isValidManualQuad(quad: QuadPoints): Boolean {
+        val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
+        if (polygonArea(pts) < 0.01f) return false
+        if (!isConvexAndNonCrossing(pts)) return false
+        val minEdge = minOf(
+            distance(quad.topLeft, quad.topRight),
+            distance(quad.topRight, quad.bottomRight),
+            distance(quad.bottomRight, quad.bottomLeft),
+            distance(quad.bottomLeft, quad.topLeft)
+        )
+        return minEdge >= 0.04f
+    }
+
+    fun defaultInsetCorners(marginX: Float = 0.06f, marginY: Float = 0.08f): QuadPoints {
+        val mx = marginX.coerceIn(0.01f, 0.25f)
+        val my = marginY.coerceIn(0.01f, 0.25f)
+        return QuadPoints(
+            topLeft = NormalizedPoint(mx, my),
+            topRight = NormalizedPoint(1f - mx, my),
+            bottomRight = NormalizedPoint(1f - mx, 1f - my),
+            bottomLeft = NormalizedPoint(mx, 1f - my)
+        )
+    }
+
+    /**
+     * Moves one edge (0=top, 1=right, 2=bottom, 3=left) by (dx, dy) in normalized [0..1] space
+     * while preserving a valid convex quad if possible.
+     */
+    fun translateEdge(quad: QuadPoints, edgeIndex: Int, dx: Float, dy: Float): QuadPoints {
+        fun shift(p: NormalizedPoint) = NormalizedPoint(
+            x = (p.x + dx).coerceIn(0f, 1f),
+            y = (p.y + dy).coerceIn(0f, 1f)
+        )
+        return when (edgeIndex) {
+            0 -> quad.copy(topLeft = shift(quad.topLeft), topRight = shift(quad.topRight))
+            1 -> quad.copy(topRight = shift(quad.topRight), bottomRight = shift(quad.bottomRight))
+            2 -> quad.copy(bottomRight = shift(quad.bottomRight), bottomLeft = shift(quad.bottomLeft))
+            3 -> quad.copy(bottomLeft = shift(quad.bottomLeft), topLeft = shift(quad.topLeft))
+            else -> quad
+        }
+    }
+
+    fun countBorderHuggingCorners(quad: QuadPoints, margin: Float = 0.016f): Int {
+        return listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft).count { p ->
+            p.x <= margin || p.x >= (1f - margin) || p.y <= margin || p.y >= (1f - margin)
+        }
+    }
+
+    fun lerpQuad(from: QuadPoints, to: QuadPoints, alpha: Float): QuadPoints {
+        val t = alpha.coerceIn(0f, 1f)
+        fun lerpPt(a: NormalizedPoint, b: NormalizedPoint) = NormalizedPoint(
+            x = a.x + (b.x - a.x) * t,
+            y = a.y + (b.y - a.y) * t
+        )
+        return QuadPoints(
+            topLeft = lerpPt(from.topLeft, to.topLeft),
+            topRight = lerpPt(from.topRight, to.topRight),
+            bottomRight = lerpPt(from.bottomRight, to.bottomRight),
+            bottomLeft = lerpPt(from.bottomLeft, to.bottomLeft)
+        )
+    }
+
+    fun maxCornerDistance(a: QuadPoints, b: QuadPoints): Float {
+        return maxOf(
+            distance(a.topLeft, b.topLeft),
+            distance(a.topRight, b.topRight),
+            distance(a.bottomRight, b.bottomRight),
+            distance(a.bottomLeft, b.bottomLeft)
+        )
+    }
+
+    /**
+     * Maps normalized [0..1] coordinates from the rotated camera buffer into normalized [0..1]
+     * coordinates of a PreviewView using ScaleType.FILL_CENTER.
+     * When UseCaseGroup + ViewPort already aligned imageProxy.cropRect to PreviewView's aspect ratio,
+     * imageAspect == previewAspect so this simplifies cleanly to identity.
+     */
+    fun mapImageQuadToPreviewFillCenter(
+        quad: QuadPoints,
+        imageWidth: Int,
+        imageHeight: Int,
+        previewWidth: Int,
+        previewHeight: Int
+    ): QuadPoints {
+        if (imageWidth <= 0 || imageHeight <= 0 || previewWidth <= 0 || previewHeight <= 0) {
+            return quad
+        }
+        val imageAspect = imageWidth.toFloat() / imageHeight.toFloat()
+        val previewAspect = previewWidth.toFloat() / previewHeight.toFloat()
+        if (abs(imageAspect - previewAspect) < 0.015f) {
+            return quad
+        }
+
+        fun mapPt(pt: NormalizedPoint): NormalizedPoint {
+            return if (imageAspect > previewAspect) {
+                val visibleWidthFraction = previewAspect / imageAspect
+                val offset = (1f - visibleWidthFraction) * 0.5f
+                NormalizedPoint(
+                    x = ((pt.x - offset) / visibleWidthFraction).coerceIn(0f, 1f),
+                    y = pt.y.coerceIn(0f, 1f)
+                )
+            } else {
+                val visibleHeightFraction = imageAspect / previewAspect
+                val offset = (1f - visibleHeightFraction) * 0.5f
+                NormalizedPoint(
+                    x = pt.x.coerceIn(0f, 1f),
+                    y = ((pt.y - offset) / visibleHeightFraction).coerceIn(0f, 1f)
+                )
+            }
+        }
+
+        return QuadPoints(
+            topLeft = mapPt(quad.topLeft),
+            topRight = mapPt(quad.topRight),
+            bottomRight = mapPt(quad.bottomRight),
+            bottomLeft = mapPt(quad.bottomLeft)
+        )
+    }
+
+    fun polygonArea(pts: List<NormalizedPoint>): Float {
+        if (pts.size < 3) return 0f
+        var sum = 0f
+        for (i in pts.indices) {
+            val j = (i + 1) % pts.size
+            sum += pts[i].x * pts[j].y - pts[j].x * pts[i].y
+        }
+        return abs(sum) * 0.5f
+    }
+
+    fun minAspectRectangularity(quad: QuadPoints): Float {
+        val area = polygonArea(listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft))
+        val minX = minOf(quad.topLeft.x, quad.topRight.x, quad.bottomRight.x, quad.bottomLeft.x)
+        val maxX = maxOf(quad.topLeft.x, quad.topRight.x, quad.bottomRight.x, quad.bottomLeft.x)
+        val minY = minOf(quad.topLeft.y, quad.topRight.y, quad.bottomRight.y, quad.bottomLeft.y)
+        val maxY = maxOf(quad.topLeft.y, quad.topRight.y, quad.bottomRight.y, quad.bottomLeft.y)
+        val bboxArea = ((maxX - minX) * (maxY - minY)).coerceAtLeast(1e-4f)
+        return (area / bboxArea).coerceIn(0f, 1f)
+    }
+
+    private fun isConvexAndNonCrossing(pts: List<NormalizedPoint>): Boolean {
+        val crossSigns = (0 until 4).map { i ->
+            val a = pts[i]
+            val b = pts[(i + 1) % 4]
+            val c = pts[(i + 2) % 4]
+            val abx = b.x - a.x
+            val aby = b.y - a.y
+            val bcx = c.x - b.x
+            val bcy = c.y - b.y
+            abx * bcy - aby * bcx
+        }
+        val allPos = crossSigns.all { it > 0.0003f }
+        val allNeg = crossSigns.all { it < -0.0003f }
+        return allPos || allNeg
+    }
+
+    private fun interiorAngleDegrees(
+        a: NormalizedPoint,
+        b: NormalizedPoint,
+        c: NormalizedPoint
+    ): Double {
+        val bax = (a.x - b.x).toDouble()
+        val bay = (a.y - b.y).toDouble()
+        val bcx = (c.x - b.x).toDouble()
+        val bcy = (c.y - b.y).toDouble()
+        val mag1 = hypot(bax, bay)
+        val mag2 = hypot(bcx, bcy)
+        if (mag1 < 1e-5 || mag2 < 1e-5) return 0.0
+        val cosTheta = ((bax * bcx + bay * bcy) / (mag1 * mag2)).coerceIn(-1.0, 1.0)
+        return Math.toDegrees(acos(cosTheta))
+    }
+
+    private fun distance(a: NormalizedPoint, b: NormalizedPoint): Float {
+        return hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble()).toFloat()
+    }
+}

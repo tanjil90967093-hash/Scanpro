@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">ScanPro</string>
+    <string name="app_subtitle">Scanner &amp; PDF Tools</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_tools">Tools</string>
+    <string name="nav_scan">Scan</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_profile">Profile</string>
+    <string name="scan_document_title">Scan Document</string>
+    <string name="scan_document_subtitle">Auto edge detection, perspective crop &amp; multi-page PDF</string>
+    <string name="import_pdf">Import PDF</string>
+    <string name="import_gallery">Gallery Import</string>
+    <string name="quick_tools">Quick Tools</string>
+    <string name="recent_documents">Recent Documents</string>
+    <string name="empty_documents_title">No documents yet</string>
+    <string name="empty_documents_body">Scan a paper document, import from Gallery, or open an existing PDF to get started.</string>
+</resources>

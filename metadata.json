@@ -1,0 +1,8 @@
+{
+  "name": "ScanPro: Scanner \u0026 PDF Tools",
+  "description": "A premium, professional document scanner and all-in-one PDF toolkit with OCR, cloud sync, and advanced editing features.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
