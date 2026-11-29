@@ -62,6 +62,7 @@ data class ScanSessionUiState(
     val detectionQuality: DetectionQualityState = DetectionQualityState.NO_DOCUMENT,
     val stabilityProgress: Float = 0f,
     val autoCaptureTrigger: Long = 0L,
+    val isCaptureInProgress: Boolean = false,
     val isRetakingCurrentPage: Boolean = false,
     val isCropMode: Boolean = false,
     val isRenderingPreview: Boolean = false,
@@ -111,7 +112,9 @@ class ScanSessionViewModel(
                     exportState = ExportUiState.Idle,
                     livePreviewQuad = null,
                     liveImageQuad = null,
-                    stabilityProgress = 0f
+                    stabilityProgress = 0f,
+                    autoCaptureTrigger = 0L,
+                    isCaptureInProgress = false
                 )
             }
         }
@@ -133,7 +136,9 @@ class ScanSessionViewModel(
                 useFrontCamera = !it.useFrontCamera,
                 livePreviewQuad = null,
                 liveImageQuad = null,
-                stabilityProgress = 0f
+                stabilityProgress = 0f,
+                autoCaptureTrigger = 0L,
+                detectionQuality = DetectionQualityState.NO_DOCUMENT
             )
         }
     }
@@ -143,7 +148,8 @@ class ScanSessionViewModel(
         _uiState.update {
             it.copy(
                 autoCaptureEnabled = !it.autoCaptureEnabled,
-                stabilityProgress = 0f
+                stabilityProgress = 0f,
+                autoCaptureTrigger = 0L
             )
         }
     }
@@ -166,17 +172,34 @@ class ScanSessionViewModel(
         _uiState.update { it.copy(zoomRatio = ratio.coerceIn(1f, 4f)) }
     }
 
+    fun setCaptureInProgress(inProgress: Boolean) {
+        _uiState.update { it.copy(isCaptureInProgress = inProgress) }
+    }
+
+    fun consumeAutoCaptureTrigger(handledTriggerId: Long) {
+        _uiState.update { state ->
+            if (state.autoCaptureTrigger == handledTriggerId) {
+                state.copy(autoCaptureTrigger = 0L)
+            } else {
+                state
+            }
+        }
+    }
+
     fun onFrameAnalyzed(
         result: FrameDetectionResult,
         nowMs: Long = System.currentTimeMillis()
     ) {
         val current = _uiState.value
+        if (current.isCaptureInProgress) return
+
         val update = stabilityTracker.update(
             detectedQuad = result.previewQuad,
             brightness = result.brightness,
             sharpnessVariance = result.sharpnessVariance,
             autoCaptureEnabled = current.autoCaptureEnabled,
-            nowMs = nowMs
+            nowMs = nowMs,
+            isCaptureInProgress = current.isCaptureInProgress
         )
         _uiState.update { state ->
             val nextImageQuad = when {
@@ -184,15 +207,15 @@ class ScanSessionViewModel(
                 update.wasOutlierRejected -> state.liveImageQuad
                 result.imageQuad == null -> state.liveImageQuad
                 state.liveImageQuad == null -> result.imageQuad
-                else -> QuadGeometry.lerpQuad(state.liveImageQuad, result.imageQuad, alpha = 0.28f)
+                else -> QuadGeometry.lerpQuad(state.liveImageQuad, result.imageQuad, alpha = 0.26f)
             }
             state.copy(
                 livePreviewQuad = update.smoothedQuad,
                 liveImageQuad = nextImageQuad,
                 detectionQuality = update.qualityState,
                 stabilityProgress = update.stabilityProgress,
-                autoCaptureTrigger = if (update.shouldAutoCapture) {
-                    state.autoCaptureTrigger + 1L
+                autoCaptureTrigger = if (update.shouldAutoCapture && state.autoCaptureTrigger == 0L) {
+                    nowMs.coerceAtLeast(1L)
                 } else {
                     state.autoCaptureTrigger
                 }
@@ -205,7 +228,9 @@ class ScanSessionViewModel(
         _uiState.update {
             it.copy(
                 stabilityProgress = 0f,
-                detectionQuality = DetectionQualityState.NO_DOCUMENT
+                detectionQuality = DetectionQualityState.NO_DOCUMENT,
+                autoCaptureTrigger = 0L,
+                isCaptureInProgress = false
             )
         }
     }
@@ -404,7 +429,15 @@ class ScanSessionViewModel(
 
     fun prepareRetakeCurrentPage() {
         stabilityTracker.reset()
-        _uiState.update { it.copy(isRetakingCurrentPage = true, isCropMode = false, stabilityProgress = 0f) }
+        _uiState.update {
+            it.copy(
+                isRetakingCurrentPage = true,
+                isCropMode = false,
+                stabilityProgress = 0f,
+                autoCaptureTrigger = 0L,
+                isCaptureInProgress = false
+            )
+        }
     }
 
     fun ensureCropModeIfNeededOnEditorOpen() {

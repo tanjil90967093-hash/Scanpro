@@ -554,11 +554,11 @@ class DocumentDetectorService {
             val highCanny = min(220.0, max(lowCanny + 32.0, otsuThreshold * 1.10))
             Imgproc.Canny(blurred, edges, lowCanny, highCanny)
             Imgproc.dilate(edges, edges, dilateKernel)
-            collectQuadsFromBinary(edges, w, h, gradMag, gradReference, minAreaFrac, candidates)
+            collectQuadsFromBinary(edges, w, h, gradMag, gradReference, minAreaFrac, scanMode, candidates)
 
             // Only early-return if we already found a large, rock-solid outer document boundary
             val topPass1 = QuadGeometry.selectBestOuterCandidate(candidates, MIN_CONFIDENCE_THRESHOLD)
-            if (topPass1 != null && topPass1.score >= 0.76 && topPass1.area >= 0.32f) {
+            if (topPass1 != null && topPass1.score >= 0.78 && topPass1.area >= 0.34f) {
                 return topPass1
             }
 
@@ -570,7 +570,7 @@ class DocumentDetectorService {
                 max(42.0, otsuThreshold * 0.65)
             )
             Imgproc.morphologyEx(edges, edges, Imgproc.MORPH_CLOSE, strongBridgeKernel)
-            collectQuadsFromBinary(edges, w, h, gradMag, gradReference, minAreaFrac, candidates)
+            collectQuadsFromBinary(edges, w, h, gradMag, gradReference, minAreaFrac, scanMode, candidates)
 
             // Pass 2: CLAHE shadow normalization + Canny (shadows / uneven illumination)
             val clahe = Imgproc.createCLAHE(2.4, Size(8.0, 8.0))
@@ -578,7 +578,7 @@ class DocumentDetectorService {
             Imgproc.GaussianBlur(claheMat, claheBlur, Size(5.0, 5.0), 0.0)
             Imgproc.Canny(claheBlur, edges, 30.0, 102.0)
             Imgproc.morphologyEx(edges, edges, Imgproc.MORPH_CLOSE, edgeBridgeKernel)
-            collectQuadsFromBinary(edges, w, h, gradMag, gradReference, minAreaFrac, candidates)
+            collectQuadsFromBinary(edges, w, h, gradMag, gradReference, minAreaFrac, scanMode, candidates)
 
             // Pass 3: Solid Otsu region (closed with 2px black border so frame-touching papers close!)
             Imgproc.morphologyEx(otsuBin, otsuBin, Imgproc.MORPH_OPEN, openKernel)
@@ -590,6 +590,7 @@ class DocumentDetectorService {
                 gradMag = gradMag,
                 gradReference = gradReference,
                 minAreaFraction = minAreaFrac,
+                scanMode = scanMode,
                 outCandidates = candidates,
                 padBorder = true
             )
@@ -613,6 +614,7 @@ class DocumentDetectorService {
                 gradMag = gradMag,
                 gradReference = gradReference,
                 minAreaFraction = minAreaFrac,
+                scanMode = scanMode,
                 outCandidates = candidates,
                 padBorder = true
             )
@@ -621,7 +623,7 @@ class DocumentDetectorService {
             val currentBest = QuadGeometry.selectBestOuterCandidate(candidates, MIN_CONFIDENCE_THRESHOLD)
             if (currentBest == null || currentBest.score < 0.45) {
                 Imgproc.Canny(claheBlur, edges, 36.0, 110.0)
-                detectQuadViaHoughLines(edges, w, h, gradMag, gradReference, minAreaFrac)
+                detectQuadViaHoughLines(edges, w, h, gradMag, gradReference, minAreaFrac, scanMode)
                     ?.let { candidates += it }
             }
 
@@ -653,6 +655,7 @@ class DocumentDetectorService {
         gradMag: Mat,
         gradReference: Double,
         minAreaFraction: Float,
+        scanMode: ScanMode,
         outCandidates: MutableList<ScoredQuadCandidate>,
         padBorder: Boolean = false
     ) {
@@ -688,7 +691,7 @@ class DocumentDetectorService {
                     ?: approximateHullQuad(contour, width, height, offset, minAreaFraction)
                     ?: continue
 
-                val score = scoreQuadCandidate(candidateQuad, gradMag, gradReference, width, height)
+                val score = scoreQuadCandidate(candidateQuad, gradMag, gradReference, width, height, scanMode)
                 if (score > 0.0) {
                     outCandidates += ScoredQuadCandidate(candidateQuad, score)
                 }
@@ -810,7 +813,8 @@ class DocumentDetectorService {
         height: Int,
         gradMag: Mat,
         gradReference: Double,
-        minAreaFraction: Float
+        minAreaFraction: Float,
+        scanMode: ScanMode
     ): ScoredQuadCandidate? {
         val lines = Mat()
         try {
@@ -872,7 +876,7 @@ class DocumentDetectorService {
             if (!QuadGeometry.validateDocumentQuad(ordered, minAreaFraction = minAreaFraction, maxAreaFraction = 0.97f)) {
                 return null
             }
-            val score = scoreQuadCandidate(ordered, gradMag, gradReference, width, height)
+            val score = scoreQuadCandidate(ordered, gradMag, gradReference, width, height, scanMode)
             return if (score > 0.0) ScoredQuadCandidate(ordered, score) else null
         } finally {
             lines.release()
@@ -902,7 +906,8 @@ class DocumentDetectorService {
         gradMag: Mat,
         gradReference: Double,
         width: Int,
-        height: Int
+        height: Int,
+        scanMode: ScanMode = ScanMode.DOCUMENT
     ): Double {
         val area = QuadGeometry.polygonArea(
             listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
@@ -912,26 +917,37 @@ class DocumentDetectorService {
         // Reject trivial full-frame sensor border false positives unless strong interior edges exist
         if (borderCorners >= 4 && area > 0.90) return -1.0
 
+        val rectangularity = QuadGeometry.minAspectRectangularity(quad).toDouble()
+        if (rectangularity < 0.52) return -1.0
+
         val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
         var strongSides = 0
         var edgeStrengthSum = 0.0
-        val minSideCutoff = max(7.5, gradReference * 0.16)
+        var minSideEffective = Double.MAX_VALUE
+        val minSideCutoff = max(6.5, gradReference * 0.15)
+        val pointCutoff = max(5.0, gradReference * 0.12)
 
         for (side in 0 until 4) {
             val a = pts[side]
             val b = pts[(side + 1) % 4]
-            val sideStrength = sampleEdgeGradient(gradMag, width, height, a, b)
-            edgeStrengthSum += sideStrength
-            if (sideStrength >= minSideCutoff) strongSides++
+            val (meanStrength, supportFraction) = sampleEdgeStats(gradMag, width, height, a, b, pointCutoff)
+            val effectiveStrength = meanStrength * (0.45 + 0.55 * supportFraction)
+            edgeStrengthSum += effectiveStrength
+            if (effectiveStrength < minSideEffective) minSideEffective = effectiveStrength
+            if (effectiveStrength >= minSideCutoff && supportFraction >= 0.35) strongSides++
         }
 
-        // Real paper boundaries must show gradient contrast along at least 2 sides
-        if (strongSides < 2) return -1.0
-        if (borderCorners >= 3 && strongSides < 3 && area > 0.88) return -1.0
+        // Require clear gradient support along at least 3 sides and measurable continuity on all 4
+        if (strongSides < 3) return -1.0
+        if (minSideEffective < minSideCutoff * 0.35) return -1.0
+        if (borderCorners >= 3 && strongSides < 4 && area > 0.88) return -1.0
 
         val avgEdgeNorm = (edgeStrengthSum / 4.0 / gradReference).coerceIn(0.0, 1.0)
+        val minSideNorm = (minSideEffective / gradReference).coerceIn(0.0, 1.0)
         val sideCoverage = strongSides / 4.0
-        val rectangularity = QuadGeometry.minAspectRectangularity(quad).toDouble()
+        val squareness = QuadGeometry.squarenessScore(quad).toDouble()
+        val aspectFit = computeAspectScore(quad, scanMode)
+
         // Monotonically reward larger valid outer document quadrilaterals over small inner graphic/text boxes
         val areaScore = when {
             area < 0.25 -> (area / 0.25) * 0.55
@@ -940,19 +956,56 @@ class DocumentDetectorService {
         }
         val borderPenalty = if (borderCorners >= 3) borderCorners * 0.08 else borderCorners * 0.03
 
-        return (0.33 * avgEdgeNorm + 0.24 * sideCoverage + 0.28 * areaScore + 0.15 * rectangularity - borderPenalty)
-            .coerceAtLeast(0.0)
+        return (0.22 * avgEdgeNorm +
+            0.15 * minSideNorm +
+            0.15 * sideCoverage +
+            0.28 * areaScore +
+            0.14 * (0.45 * rectangularity + 0.55 * squareness) +
+            0.06 * aspectFit -
+            borderPenalty).coerceAtLeast(0.0)
     }
 
-    private fun sampleEdgeGradient(
+    private fun computeAspectScore(quad: QuadPoints, scanMode: ScanMode): Double {
+        val topW = hypot(
+            (quad.topRight.x - quad.topLeft.x).toDouble(),
+            (quad.topRight.y - quad.topLeft.y).toDouble()
+        )
+        val bottomW = hypot(
+            (quad.bottomRight.x - quad.bottomLeft.x).toDouble(),
+            (quad.bottomRight.y - quad.bottomLeft.y).toDouble()
+        )
+        val leftH = hypot(
+            (quad.bottomLeft.x - quad.topLeft.x).toDouble(),
+            (quad.bottomLeft.y - quad.topLeft.y).toDouble()
+        )
+        val rightH = hypot(
+            (quad.bottomRight.x - quad.topRight.x).toDouble(),
+            (quad.bottomRight.y - quad.topRight.y).toDouble()
+        )
+        val avgW = (topW + bottomW) * 0.5
+        val avgH = max(0.01, (leftH + rightH) * 0.5)
+        val ratio = avgW / avgH
+        val target = when (scanMode) {
+            ScanMode.DOCUMENT -> if (ratio >= 1.0) 1.414 else 0.707
+            ScanMode.ID_CARD -> if (ratio >= 1.0) 1.586 else 0.630
+            ScanMode.PASSPORT -> if (ratio >= 1.0) 1.420 else 0.704
+            ScanMode.RECEIPT -> 0.52
+        }
+        val diff = abs(ratio - target) / max(target, 0.5)
+        return (1.0 - diff * 0.65).coerceIn(0.15, 1.0)
+    }
+
+    private fun sampleEdgeStats(
         gradMag: Mat,
         width: Int,
         height: Int,
         a: NormalizedPoint,
-        b: NormalizedPoint
-    ): Double {
-        val steps = 14
+        b: NormalizedPoint,
+        pointCutoff: Double
+    ): Pair<Double, Double> {
+        val steps = 17
         var sum = 0.0
+        var supportedCount = 0
         var count = 0
         for (i in 1 until steps) {
             val t = i.toFloat() / steps.toFloat()
@@ -967,9 +1020,14 @@ class DocumentDetectorService {
                 }
             }
             sum += localMax
+            if (localMax >= pointCutoff) supportedCount++
             count++
         }
-        return if (count > 0) sum / count else 0.0
+        return if (count > 0) {
+            (sum / count) to (supportedCount.toDouble() / count.toDouble())
+        } else {
+            0.0 to 0.0
+        }
     }
 
     private fun computeLaplacianVariance(gray: Mat): Double {

@@ -29,10 +29,10 @@ data class StabilityUpdate(
 class DocumentStabilityTracker(
     private val minBrightness: Double = 36.0,
     private val minSharpnessVariance: Double = 32.0,
-    private val maxStableDelta: Float = 0.028f,
-    private val requiredStableMs: Long = 900L,
-    private val captureCooldownMs: Long = 2500L,
-    private val emaAlpha: Float = 0.28f,
+    private val maxStableDelta: Float = 0.024f,
+    private val requiredStableMs: Long = 850L,
+    private val captureCooldownMs: Long = 2600L,
+    private val emaAlpha: Float = 0.26f,
     private val microJitterDeadband: Float = 0.0045f,
     private val outlierJumpThreshold: Float = 0.14f,
     private val outlierAreaCollapseRatio: Float = 0.50f,
@@ -42,6 +42,7 @@ class DocumentStabilityTracker(
 ) {
     private var smoothedQuad: QuadPoints? = null
     private var lastValidQuad: QuadPoints? = null
+    private var lastRawInlierQuad: QuadPoints? = null
     private var pendingOutlierQuad: QuadPoints? = null
     private var consecutiveOutlierFrames: Int = 0
     private var consecutiveStableFrames: Int = 0
@@ -52,6 +53,7 @@ class DocumentStabilityTracker(
     fun reset() {
         smoothedQuad = null
         lastValidQuad = null
+        lastRawInlierQuad = null
         pendingOutlierQuad = null
         consecutiveOutlierFrames = 0
         consecutiveStableFrames = 0
@@ -64,18 +66,35 @@ class DocumentStabilityTracker(
         brightness: Double,
         sharpnessVariance: Double,
         autoCaptureEnabled: Boolean,
-        nowMs: Long
+        nowMs: Long,
+        isCaptureInProgress: Boolean = false
     ): StabilityUpdate {
-        // Handle dropped frames: hold last valid corners briefly and decay stability smoothly
+        if (isCaptureInProgress) {
+            return StabilityUpdate(
+                smoothedQuad = smoothedQuad,
+                qualityState = if (smoothedQuad != null) DetectionQualityState.LOCKED else DetectionQualityState.NO_DOCUMENT,
+                stabilityProgress = if (smoothedQuad != null) 1f else 0f,
+                consecutiveStableFrames = consecutiveStableFrames,
+                shouldAutoCapture = false,
+                wasOutlierRejected = false
+            )
+        }
+
+        // Handle dropped frames: hold last valid corners through a short grace buffer so UI never flickers
         if (detectedQuad == null) {
             missedFrames++
             pendingOutlierQuad = null
             consecutiveOutlierFrames = 0
-            consecutiveStableFrames = (consecutiveStableFrames - 1).coerceAtLeast(0)
+
+            // Single missed frame acts as a pure grace hold; subsequent misses decay and then clear
+            if (missedFrames >= 2) {
+                consecutiveStableFrames = (consecutiveStableFrames - 1).coerceAtLeast(0)
+            }
 
             if (missedFrames >= maxMissedFramesHold) {
                 smoothedQuad = null
                 lastValidQuad = null
+                lastRawInlierQuad = null
                 stableStartMs = null
                 consecutiveStableFrames = 0
             }
@@ -129,6 +148,7 @@ class DocumentStabilityTracker(
             // Confirmed scene shift: transition cleanly to the new document position
             smoothedQuad = QuadGeometry.lerpQuad(currentSmoothed, detectedQuad, alpha = 0.65f)
             lastValidQuad = smoothedQuad
+            lastRawInlierQuad = detectedQuad
             pendingOutlierQuad = null
             consecutiveOutlierFrames = 0
             consecutiveStableFrames = 0
@@ -164,6 +184,7 @@ class DocumentStabilityTracker(
             consecutiveStableFrames = (consecutiveStableFrames - 1).coerceAtLeast(0)
             stableStartMs = null
             lastValidQuad = nextSmoothed
+            lastRawInlierQuad = detectedQuad
             return StabilityUpdate(
                 smoothedQuad = nextSmoothed,
                 qualityState = DetectionQualityState.LOW_LIGHT,
@@ -177,6 +198,7 @@ class DocumentStabilityTracker(
             consecutiveStableFrames = (consecutiveStableFrames - 1).coerceAtLeast(0)
             stableStartMs = null
             lastValidQuad = nextSmoothed
+            lastRawInlierQuad = detectedQuad
             return StabilityUpdate(
                 smoothedQuad = nextSmoothed,
                 qualityState = DetectionQualityState.BLURRY,
@@ -186,11 +208,22 @@ class DocumentStabilityTracker(
             )
         }
 
-        val movement = lastValidQuad?.let { QuadGeometry.maxCornerDistance(it, nextSmoothed) } ?: 0f
+        // Measure true corner movement on the raw detected corners (not just post-EMA corners)
+        // so steady hand panning cannot masquerade as locked stability.
+        val rawFrameMovement = lastRawInlierQuad?.let {
+            QuadGeometry.maxCornerDistance(it, detectedQuad)
+        } ?: 0f
+        val driftFromSmoothed = QuadGeometry.maxCornerDistance(nextSmoothed, detectedQuad)
+        val smoothedMovement = lastValidQuad?.let {
+            QuadGeometry.maxCornerDistance(it, nextSmoothed)
+        } ?: 0f
+        val movement = maxOf(rawFrameMovement, driftFromSmoothed, smoothedMovement)
+
         lastValidQuad = nextSmoothed
+        lastRawInlierQuad = detectedQuad
 
         if (movement > maxStableDelta) {
-            // Smooth decay on moderate movement instead of resetting stability to 0 immediately
+            // Smooth decay on moderate movement instead of snapping stability to 0 on a minor wobble
             consecutiveStableFrames = (consecutiveStableFrames - 1).coerceAtLeast(0)
             if (consecutiveStableFrames == 0) {
                 stableStartMs = nowMs
@@ -205,7 +238,7 @@ class DocumentStabilityTracker(
             )
         }
 
-        // Frame is steady: advance consecutive frame counter & track hold duration
+        // All 4 corners stayed within maxStableDelta: advance stability & hold timer
         if (stableStartMs == null) {
             stableStartMs = nowMs
         }

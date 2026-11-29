@@ -27,7 +27,8 @@ object QuadGeometry {
     ): ScoredQuadCandidate? {
         val valid = candidates.filter { candidate ->
             candidate.score >= minScore &&
-                validateDocumentQuad(candidate.quad, minAreaFraction = 0.05f, maxAreaFraction = 0.97f)
+                validateDocumentQuad(candidate.quad, minAreaFraction = 0.05f, maxAreaFraction = 0.97f) &&
+                minAspectRectangularity(candidate.quad) >= 0.52f
         }
         if (valid.isEmpty()) return null
 
@@ -38,12 +39,12 @@ object QuadGeometry {
             val enclosingOuter = sortedByArea.firstOrNull { outer ->
                 outer !== candidate &&
                     outer.score >= minScore &&
-                    outer.area > candidate.area * 1.28f &&
+                    outer.area > candidate.area * 1.20f &&
                     containsQuad(outer.quad, candidate.quad)
             }
             if (enclosingOuter != null) {
                 // Heavily penalize inner boxes contained within a valid outer paper quad
-                candidate.copy(score = candidate.score * 0.35)
+                candidate.copy(score = candidate.score * 0.30)
             } else {
                 candidate
             }
@@ -104,13 +105,13 @@ object QuadGeometry {
 
         if (!isConvexAndNonCrossing(pts)) return false
 
-        // Validate interior angles within [34°, 146°] to handle strong perspective skew while rejecting spikes
+        // Validate interior angles within [38°, 142°] to handle perspective skew while rejecting spikes
         for (i in 0 until 4) {
             val prev = pts[(i + 3) % 4]
             val curr = pts[i]
             val next = pts[(i + 1) % 4]
             val angleDeg = interiorAngleDegrees(prev, curr, next)
-            if (angleDeg < 34.0 || angleDeg > 146.0) return false
+            if (angleDeg < 38.0 || angleDeg > 142.0) return false
         }
 
         val topW = distance(quad.topLeft, quad.topRight)
@@ -122,12 +123,12 @@ object QuadGeometry {
 
         val widthRatio = min(topW, bottomW) / max(topW, bottomW).coerceAtLeast(1e-4f)
         val heightRatio = min(leftH, rightH) / max(leftH, rightH).coerceAtLeast(1e-4f)
-        if (widthRatio < 0.30f || heightRatio < 0.30f) return false
+        if (widthRatio < 0.35f || heightRatio < 0.35f) return false
 
         val avgW = (topW + bottomW) * 0.5f
         val avgH = (leftH + rightH) * 0.5f
         val aspect = avgW / avgH.coerceAtLeast(0.01f)
-        if (aspect < 0.20f || aspect > 4.6f) return false
+        if (aspect < 0.22f || aspect > 4.4f) return false
 
         return true
     }
@@ -312,6 +313,32 @@ object QuadGeometry {
         val maxY = maxOf(quad.topLeft.y, quad.topRight.y, quad.bottomRight.y, quad.bottomLeft.y)
         val bboxArea = ((maxX - minX) * (maxY - minY)).coerceAtLeast(1e-4f)
         return (area / bboxArea).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Combines opposite-side symmetry and corner orthogonality to distinguish true rectangular
+     * pages from skewed desk clutter or trapezoidal background noise.
+     */
+    fun squarenessScore(quad: QuadPoints): Float {
+        val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
+        var maxDeviation = 0.0
+        var sumDeviation = 0.0
+        for (i in 0 until 4) {
+            val angle = interiorAngleDegrees(pts[(i + 3) % 4], pts[i], pts[(i + 1) % 4])
+            val dev = abs(angle - 90.0)
+            sumDeviation += dev
+            if (dev > maxDeviation) maxDeviation = dev
+        }
+        val angleScore = (1.0 - (sumDeviation / 4.0) / 48.0).coerceIn(0.0, 1.0)
+        val topW = distance(quad.topLeft, quad.topRight)
+        val bottomW = distance(quad.bottomLeft, quad.bottomRight)
+        val leftH = distance(quad.topLeft, quad.bottomLeft)
+        val rightH = distance(quad.topRight, quad.bottomRight)
+        val wBal = min(topW, bottomW) / max(topW, bottomW).coerceAtLeast(1e-4f)
+        val hBal = min(leftH, rightH) / max(leftH, rightH).coerceAtLeast(1e-4f)
+        val balanceScore = ((wBal + hBal) * 0.5f).coerceIn(0f, 1f)
+        val worstAnglePenalty = if (maxDeviation > 42.0) 0.15f else 0f
+        return (0.55f * angleScore.toFloat() + 0.45f * balanceScore - worstAnglePenalty).coerceIn(0f, 1f)
     }
 
     private fun isPointInConvexQuad(

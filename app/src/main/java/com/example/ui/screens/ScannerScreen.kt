@@ -175,6 +175,7 @@ fun ScannerScreen(
     val currentPreviewHeight by rememberUpdatedState(previewHeightPx)
     val currentUseFront by rememberUpdatedState(uiState.useFrontCamera)
     val currentScanMode by rememberUpdatedState(uiState.scanMode)
+    val currentIsCapturing by rememberUpdatedState(isCapturing)
 
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     LaunchedEffect(focusPoint) {
@@ -186,40 +187,53 @@ fun ScannerScreen(
 
     val performCapture: () -> Unit = {
         val capture = imageCapture
-        if (capture != null && !isCapturing && hasCameraPermission && cameraError == null) {
+        if (capture != null && !isCapturing && !uiState.isCaptureInProgress && hasCameraPermission && cameraError == null) {
             isCapturing = true
+            scanViewModel.setCaptureInProgress(true)
             val capturedImageQuad = uiState.liveImageQuad
             val outFile = scanViewModel.createTempCaptureFile()
             val opts = ImageCapture.OutputFileOptions.Builder(outFile).build()
-            capture.takePicture(
-                opts,
-                ContextCompat.getMainExecutor(context),
-                object : ImageCapture.OnImageSavedCallback {
-                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                        scanViewModel.onPhotoCaptured(
-                            file = outFile,
-                            capturedImageQuadHint = capturedImageQuad
-                        ) { stayInScannerForMultiPage ->
-                            isCapturing = false
-                            if (!stayInScannerForMultiPage) {
-                                onOpenEditor()
+            runCatching {
+                capture.takePicture(
+                    opts,
+                    ContextCompat.getMainExecutor(context),
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                            scanViewModel.onPhotoCaptured(
+                                file = outFile,
+                                capturedImageQuadHint = capturedImageQuad
+                            ) { stayInScannerForMultiPage ->
+                                isCapturing = false
+                                scanViewModel.setCaptureInProgress(false)
+                                if (!stayInScannerForMultiPage) {
+                                    onOpenEditor()
+                                }
                             }
                         }
-                    }
 
-                    override fun onError(exception: ImageCaptureException) {
-                        isCapturing = false
-                        cameraError = exception.message ?: "Capture failed"
+                        override fun onError(exception: ImageCaptureException) {
+                            isCapturing = false
+                            scanViewModel.resetStabilityAfterCapture()
+                            cameraError = exception.message ?: "Capture failed"
+                        }
                     }
-                }
-            )
+                )
+            }.onFailure { err ->
+                isCapturing = false
+                scanViewModel.resetStabilityAfterCapture()
+                cameraError = err.message ?: "Capture failed"
+            }
         }
     }
 
-    // Trigger automatic capture when stability tracker locks on a clear, steady document
-    LaunchedEffect(uiState.autoCaptureTrigger) {
-        if (uiState.autoCaptureTrigger > 0L && uiState.autoCaptureEnabled) {
-            performCapture()
+    // Consume single-shot auto-capture trigger cleanly so returning to ScannerScreen never replays capture
+    LaunchedEffect(uiState.autoCaptureTrigger, uiState.autoCaptureEnabled) {
+        val triggerId = uiState.autoCaptureTrigger
+        if (triggerId > 0L) {
+            scanViewModel.consumeAutoCaptureTrigger(triggerId)
+            if (uiState.autoCaptureEnabled && !isCapturing && !uiState.isCaptureInProgress) {
+                performCapture()
+            }
         }
     }
 
@@ -315,18 +329,22 @@ fun ScannerScreen(
                                 .apply {
                                     setAnalyzer(analysisExecutor) { imageProxy ->
                                         try {
-                                            val now = System.currentTimeMillis()
-                                            val prevMs = lastAnalysisMs.get()
-                                            if (now - prevMs >= 110L && lastAnalysisMs.compareAndSet(prevMs, now)) {
-                                                val detection = documentDetectorService.analyzeCameraFrame(
-                                                    imageProxy = imageProxy,
-                                                    isFrontCamera = currentUseFront,
-                                                    previewWidth = currentPreviewWidth,
-                                                    previewHeight = currentPreviewHeight,
-                                                    scanMode = currentScanMode
-                                                )
-                                                previewView.post {
-                                                    scanViewModel.onFrameAnalyzed(detection, now)
+                                            if (!currentIsCapturing) {
+                                                val now = System.currentTimeMillis()
+                                                val prevMs = lastAnalysisMs.get()
+                                                if (now - prevMs >= 110L && lastAnalysisMs.compareAndSet(prevMs, now)) {
+                                                    val detection = documentDetectorService.analyzeCameraFrame(
+                                                        imageProxy = imageProxy,
+                                                        isFrontCamera = currentUseFront,
+                                                        previewWidth = currentPreviewWidth,
+                                                        previewHeight = currentPreviewHeight,
+                                                        scanMode = currentScanMode
+                                                    )
+                                                    previewView.post {
+                                                        if (!currentIsCapturing) {
+                                                            scanViewModel.onFrameAnalyzed(detection, now)
+                                                        }
+                                                    }
                                                 }
                                             }
                                         } finally {

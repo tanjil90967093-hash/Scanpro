@@ -359,4 +359,86 @@ class ScanProUnitTest {
         assertEquals(DetectionQualityState.LOCKED, locked.qualityState)
         assertTrue(locked.shouldAutoCapture)
     }
+
+    @Test
+    fun stabilityTracker_rejectsPanningMaskedByEmaAndHoldsSingleFrameGraceBuffer() {
+        val tracker = DocumentStabilityTracker(
+            minBrightness = 40.0,
+            minSharpnessVariance = 35.0,
+            maxStableDelta = 0.024f,
+            requiredStableMs = 400L,
+            captureCooldownMs = 2000L,
+            emaAlpha = 0.25f,
+            requiredStableFrames = 4,
+            maxMissedFramesHold = 3
+        )
+        // Continuous panning by 0.035 per frame: EMA step is only ~0.00875 < 0.024,
+        // but raw corner movement exceeds maxStableDelta so it must NOT advance toward lock.
+        val q0 = QuadPoints(
+            topLeft = NormalizedPoint(0.10f, 0.12f),
+            topRight = NormalizedPoint(0.80f, 0.12f),
+            bottomRight = NormalizedPoint(0.80f, 0.80f),
+            bottomLeft = NormalizedPoint(0.10f, 0.80f)
+        )
+        val q1 = QuadPoints(
+            topLeft = NormalizedPoint(0.135f, 0.12f),
+            topRight = NormalizedPoint(0.835f, 0.12f),
+            bottomRight = NormalizedPoint(0.835f, 0.80f),
+            bottomLeft = NormalizedPoint(0.135f, 0.80f)
+        )
+        val q2 = QuadPoints(
+            topLeft = NormalizedPoint(0.17f, 0.12f),
+            topRight = NormalizedPoint(0.87f, 0.12f),
+            bottomRight = NormalizedPoint(0.87f, 0.80f),
+            bottomLeft = NormalizedPoint(0.17f, 0.80f)
+        )
+
+        tracker.update(q0, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1000L)
+        val pan1 = tracker.update(q1, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1200L)
+        val pan2 = tracker.update(q2, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1500L)
+        assertFalse(pan1.shouldAutoCapture)
+        assertFalse(pan2.shouldAutoCapture)
+        assertEquals(0, pan2.consecutiveStableFrames)
+
+        // Hold steady on q2: first ~2 frames finish EMA catch-up, next 2 frames advance stable count to 2
+        tracker.update(q2, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1600L)
+        tracker.update(q2, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1720L)
+        tracker.update(q2, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1840L)
+        val beforeDrop = tracker.update(q2, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 1960L)
+        assertEquals(2, beforeDrop.consecutiveStableFrames)
+
+        val singleGraceDrop = tracker.update(null, brightness = 130.0, sharpnessVariance = 90.0, autoCaptureEnabled = true, nowMs = 2080L)
+        assertNotNull(singleGraceDrop.smoothedQuad)
+        assertEquals(2, singleGraceDrop.consecutiveStableFrames)
+        assertFalse(singleGraceDrop.shouldAutoCapture)
+
+        // While a capture is already in progress, autoCapture never re-fires
+        val duringCapture = tracker.update(
+            q2,
+            brightness = 130.0,
+            sharpnessVariance = 90.0,
+            autoCaptureEnabled = true,
+            nowMs = 2300L,
+            isCaptureInProgress = true
+        )
+        assertFalse(duringCapture.shouldAutoCapture)
+    }
+
+    @Test
+    fun quadGeometry_squarenessScoreRewardsRectanglesOverSkewedNoise() {
+        val cleanPage = QuadPoints(
+            topLeft = NormalizedPoint(0.12f, 0.10f),
+            topRight = NormalizedPoint(0.88f, 0.11f),
+            bottomRight = NormalizedPoint(0.89f, 0.89f),
+            bottomLeft = NormalizedPoint(0.11f, 0.88f)
+        )
+        val heavySkew = QuadPoints(
+            topLeft = NormalizedPoint(0.28f, 0.15f),
+            topRight = NormalizedPoint(0.86f, 0.22f),
+            bottomRight = NormalizedPoint(0.92f, 0.85f),
+            bottomLeft = NormalizedPoint(0.12f, 0.72f)
+        )
+        assertTrue(QuadGeometry.squarenessScore(cleanPage) > 0.90f)
+        assertTrue(QuadGeometry.squarenessScore(cleanPage) > QuadGeometry.squarenessScore(heavySkew))
+    }
 }
