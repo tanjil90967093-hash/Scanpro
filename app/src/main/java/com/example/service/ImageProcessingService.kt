@@ -10,9 +10,11 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.media.ExifInterface
 import android.net.Uri
+import com.example.domain.model.DocumentDetectionStatus
 import com.example.domain.model.QuadPoints
 import com.example.domain.model.ScanFilter
 import com.example.domain.model.ScanMode
+import com.example.service.ai.GeminiDocumentCornerDetector
 import com.example.service.scanner.DocumentAutoCropper
 import com.example.service.scanner.DocumentCropResult
 import com.example.service.scanner.DocumentDetectorService
@@ -28,7 +30,8 @@ import kotlin.math.roundToInt
 class ImageProcessingService(
     private val context: Context,
     private val documentDetectorService: DocumentDetectorService = DocumentDetectorService(),
-    private val documentAutoCropper: DocumentAutoCropper = DocumentAutoCropper(documentDetectorService)
+    private val documentAutoCropper: DocumentAutoCropper = DocumentAutoCropper(documentDetectorService),
+    private val geminiCornerDetector: GeminiDocumentCornerDetector = GeminiDocumentCornerDetector()
 ) {
 
     suspend fun copyUriToFile(uri: Uri, targetFile: File): File = withContext(Dispatchers.IO) {
@@ -113,6 +116,35 @@ class ImageProcessingService(
             scanMode = scanMode,
             maxOutputDimension = maxOutputDimension,
             liveHint = liveHint
+        )
+    }
+
+    /**
+     * Post-capture AI Smart Auto-Crop pipeline:
+     * 1. Queries Gemini vision (Firebase AI Logic) for exact 4 outer normalized corners.
+     * 2. Falls back cleanly to on-device OpenCV or a safe default inset crop if offline, timed out, or unclear.
+     */
+    suspend fun detectSmartCornersWithAi(
+        bitmap: Bitmap,
+        scanMode: ScanMode = ScanMode.DOCUMENT
+    ): Triple<QuadPoints, DocumentDetectionStatus, Float> {
+        val aiCorners = geminiCornerDetector.detectCorners(bitmap, scanMode)
+        if (aiCorners != null) {
+            return Triple(aiCorners, DocumentDetectionStatus.AUTO_DETECTED, 0.96f)
+        }
+
+        val fallbackResult = detectAndAutoCrop(
+            bitmap = bitmap,
+            scanMode = scanMode,
+            maxOutputDimension = 1400
+        )
+        if (!fallbackResult.croppedBitmap.isRecycled) {
+            fallbackResult.croppedBitmap.recycle()
+        }
+        return Triple(
+            fallbackResult.corners,
+            fallbackResult.status,
+            fallbackResult.confidence
         )
     }
 

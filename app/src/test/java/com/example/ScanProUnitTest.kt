@@ -10,6 +10,7 @@ import com.example.domain.model.QuadPoints
 import com.example.domain.model.ScanFilter
 import com.example.domain.model.ScanMode
 import com.example.domain.model.ScannedDocument
+import com.example.service.ai.GeminiDocumentCornerDetector
 import com.example.service.scanner.DetectionQualityState
 import com.example.service.scanner.DocumentStabilityTracker
 import com.example.service.scanner.QuadGeometry
@@ -440,5 +441,51 @@ class ScanProUnitTest {
         )
         assertTrue(QuadGeometry.squarenessScore(cleanPage) > 0.90f)
         assertTrue(QuadGeometry.squarenessScore(cleanPage) > QuadGeometry.squarenessScore(heavySkew))
+    }
+
+    @Test
+    fun geminiCornerParser_scalesNormalizedCoordinatesAndOrdersAndValidates() {
+        val validJson = """
+            {
+              "top_left": [120, 90],
+              "top_right": [880, 110],
+              "bottom_right": [895, 920],
+              "bottom_left": [105, 905]
+            }
+        """.trimIndent()
+        val parsed = GeminiDocumentCornerDetector.parseCornersJson(validJson)
+        assertNotNull(parsed)
+        assertEquals(0.12f, parsed!!.topLeft.x, 0.0001f)
+        assertEquals(0.09f, parsed.topLeft.y, 0.0001f)
+        assertEquals(0.88f, parsed.topRight.x, 0.0001f)
+        assertEquals(0.895f, parsed.bottomRight.x, 0.0001f)
+        assertEquals(0.905f, parsed.bottomLeft.y, 0.0001f)
+
+        // Clamps out-of-bounds values cleanly and reorders scrambled labels
+        val scrambledAndClamped = """
+            {
+              "top_left": [920, 910],
+              "top_right": [-40, 80],
+              "bottom_right": [110, 940],
+              "bottom_left": [1040, 90]
+            }
+        """.trimIndent()
+        val ordered = GeminiDocumentCornerDetector.parseCornersJson(scrambledAndClamped)
+        assertNotNull(ordered)
+        assertEquals(0.0f, ordered!!.topLeft.x, 0.0001f)
+        assertEquals(0.08f, ordered.topLeft.y, 0.0001f)
+        assertEquals(1.0f, ordered.topRight.x, 0.0001f)
+
+        // Rejects tiny inner boxes and malformed JSON
+        val tinyBoxJson = """
+            {
+              "top_left": [450, 450],
+              "top_right": [520, 450],
+              "bottom_right": [520, 520],
+              "bottom_left": [450, 520]
+            }
+        """.trimIndent()
+        assertNull(GeminiDocumentCornerDetector.parseCornersJson(tinyBoxJson))
+        assertNull(GeminiDocumentCornerDetector.parseCornersJson("{not valid json"))
     }
 }

@@ -2,6 +2,7 @@ package com.example.ui.viewmodel
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -19,10 +20,8 @@ import com.example.domain.model.ScannedDocument
 import com.example.service.ImageProcessingService
 import com.example.service.OcrService
 import com.example.service.PdfService
-import com.example.service.scanner.DetectionQualityState
-import com.example.service.scanner.DocumentStabilityTracker
-import com.example.service.scanner.FrameDetectionResult
 import com.example.service.scanner.QuadGeometry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -55,14 +54,9 @@ data class ScanSessionUiState(
     val zoomRatio: Float = 1f,
     val useFrontCamera: Boolean = false,
     val hasFrontCamera: Boolean = false,
-    val autoCaptureEnabled: Boolean = true,
     val isMultiPageMode: Boolean = false,
-    val livePreviewQuad: QuadPoints? = null,
-    val liveImageQuad: QuadPoints? = null,
-    val detectionQuality: DetectionQualityState = DetectionQualityState.NO_DOCUMENT,
-    val stabilityProgress: Float = 0f,
-    val autoCaptureTrigger: Long = 0L,
-    val isCaptureInProgress: Boolean = false,
+    val isProcessingCapture: Boolean = false,
+    val processingMessage: String = "Optimizing & detecting document...",
     val isRetakingCurrentPage: Boolean = false,
     val isCropMode: Boolean = false,
     val isRenderingPreview: Boolean = false,
@@ -83,6 +77,10 @@ class ScanSessionViewModel(
     private val ocrService: OcrService
 ) : ViewModel() {
 
+    companion object {
+        private const val TAG = "ScanSessionViewModel"
+    }
+
     private val _uiState = MutableStateFlow(ScanSessionUiState())
     val uiState: StateFlow<ScanSessionUiState> = _uiState.asStateFlow()
 
@@ -92,13 +90,11 @@ class ScanSessionViewModel(
     private val _cropSourceBitmap = MutableStateFlow<Bitmap?>(null)
     val cropSourceBitmap: StateFlow<Bitmap?> = _cropSourceBitmap.asStateFlow()
 
-    private val stabilityTracker = DocumentStabilityTracker()
     private var previewJob: Job? = null
     private var cachedRawPath: String? = null
     private var cachedRawBitmap: Bitmap? = null
 
     fun startSession(mode: ScanMode = ScanMode.DOCUMENT, clearExisting: Boolean = false) {
-        stabilityTracker.reset()
         _uiState.update { current ->
             if (clearExisting) {
                 ScanSessionUiState(
@@ -109,12 +105,8 @@ class ScanSessionViewModel(
                 current.copy(
                     scanMode = mode,
                     isRetakingCurrentPage = false,
-                    exportState = ExportUiState.Idle,
-                    livePreviewQuad = null,
-                    liveImageQuad = null,
-                    stabilityProgress = 0f,
-                    autoCaptureTrigger = 0L,
-                    isCaptureInProgress = false
+                    isProcessingCapture = false,
+                    exportState = ExportUiState.Idle
                 )
             }
         }
@@ -130,28 +122,7 @@ class ScanSessionViewModel(
 
     fun toggleCameraLens() {
         if (!_uiState.value.hasFrontCamera) return
-        stabilityTracker.reset()
-        _uiState.update {
-            it.copy(
-                useFrontCamera = !it.useFrontCamera,
-                livePreviewQuad = null,
-                liveImageQuad = null,
-                stabilityProgress = 0f,
-                autoCaptureTrigger = 0L,
-                detectionQuality = DetectionQualityState.NO_DOCUMENT
-            )
-        }
-    }
-
-    fun toggleAutoCapture() {
-        stabilityTracker.reset()
-        _uiState.update {
-            it.copy(
-                autoCaptureEnabled = !it.autoCaptureEnabled,
-                stabilityProgress = 0f,
-                autoCaptureTrigger = 0L
-            )
-        }
+        _uiState.update { it.copy(useFrontCamera = !it.useFrontCamera) }
     }
 
     fun toggleMultiPageMode() {
@@ -172,166 +143,90 @@ class ScanSessionViewModel(
         _uiState.update { it.copy(zoomRatio = ratio.coerceIn(1f, 4f)) }
     }
 
-    fun setCaptureInProgress(inProgress: Boolean) {
-        _uiState.update { it.copy(isCaptureInProgress = inProgress) }
-    }
-
-    fun consumeAutoCaptureTrigger(handledTriggerId: Long) {
-        _uiState.update { state ->
-            if (state.autoCaptureTrigger == handledTriggerId) {
-                state.copy(autoCaptureTrigger = 0L)
-            } else {
-                state
-            }
-        }
-    }
-
-    fun onFrameAnalyzed(
-        result: FrameDetectionResult,
-        nowMs: Long = System.currentTimeMillis()
-    ) {
-        val current = _uiState.value
-        if (current.isCaptureInProgress) return
-
-        val update = stabilityTracker.update(
-            detectedQuad = result.previewQuad,
-            brightness = result.brightness,
-            sharpnessVariance = result.sharpnessVariance,
-            autoCaptureEnabled = current.autoCaptureEnabled,
-            nowMs = nowMs,
-            isCaptureInProgress = current.isCaptureInProgress
-        )
-        _uiState.update { state ->
-            val nextImageQuad = when {
-                update.smoothedQuad == null -> null
-                update.wasOutlierRejected -> state.liveImageQuad
-                result.imageQuad == null -> state.liveImageQuad
-                state.liveImageQuad == null -> result.imageQuad
-                else -> QuadGeometry.lerpQuad(state.liveImageQuad, result.imageQuad, alpha = 0.26f)
-            }
-            state.copy(
-                livePreviewQuad = update.smoothedQuad,
-                liveImageQuad = nextImageQuad,
-                detectionQuality = update.qualityState,
-                stabilityProgress = update.stabilityProgress,
-                autoCaptureTrigger = if (update.shouldAutoCapture && state.autoCaptureTrigger == 0L) {
-                    nowMs.coerceAtLeast(1L)
-                } else {
-                    state.autoCaptureTrigger
-                }
-            )
-        }
-    }
-
-    fun resetStabilityAfterCapture() {
-        stabilityTracker.reset()
-        _uiState.update {
-            it.copy(
-                stabilityProgress = 0f,
-                detectionQuality = DetectionQualityState.NO_DOCUMENT,
-                autoCaptureTrigger = 0L,
-                isCaptureInProgress = false
-            )
-        }
-    }
-
     fun createTempCaptureFile(): File {
         return File(documentRepository.draftDir, "cap_${UUID.randomUUID()}.jpg")
     }
 
     fun onPhotoCaptured(
         file: File,
-        capturedImageQuadHint: QuadPoints? = _uiState.value.liveImageQuad,
         onComplete: ((isMultiPage: Boolean) -> Unit)? = null
     ) {
         viewModelScope.launch {
-            val prefs = preferencesRepository.preferencesFlow.first()
-            val scanMode = _uiState.value.scanMode
-            val decoded = imageProcessingService.decodeFileScaled(file.absolutePath, maxDimension = 1800)
-
-            val cropResult = if (decoded != null) {
-                try {
-                    imageProcessingService.detectAndAutoCrop(
-                        bitmap = decoded,
-                        scanMode = scanMode,
-                        liveHint = capturedImageQuadHint,
-                        maxOutputDimension = 1600
-                    )
-                } finally {
-                    if (!decoded.isRecycled) decoded.recycle()
-                }
-            } else {
-                null
+            _uiState.update {
+                it.copy(
+                    isProcessingCapture = true,
+                    processingMessage = "Optimizing & detecting document...",
+                    errorMessage = null
+                )
             }
-
-            if (cropResult != null && !cropResult.croppedBitmap.isRecycled) {
-                cropResult.croppedBitmap.recycle()
-            }
-
-            val resolvedHintOnly = if (cropResult == null) {
-                capturedImageQuadHint?.let { hint ->
-                    QuadGeometry.orderCorners(
-                        listOf(hint.topLeft, hint.topRight, hint.bottomRight, hint.bottomLeft)
-                    )?.takeIf { QuadGeometry.validateDocumentQuad(it) }
-                }
-            } else {
-                null
-            }
-
-            val finalStatus = when {
-                cropResult != null -> cropResult.status
-                resolvedHintOnly != null -> DocumentDetectionStatus.AUTO_DETECTED
-                else -> DocumentDetectionStatus.DETECTION_FAILED_FALLBACK
-            }
-            val finalCorners = cropResult?.corners ?: resolvedHintOnly ?: QuadGeometry.defaultInsetCorners()
-            val finalConfidence = cropResult?.confidence ?: if (resolvedHintOnly != null) 0.55f else 0f
-            val detectionFailed = finalStatus != DocumentDetectionStatus.AUTO_DETECTED
-
-            val draft = DraftScanPage(
-                id = UUID.randomUUID().toString(),
-                rawImagePath = file.absolutePath,
-                previewImagePath = file.absolutePath,
-                corners = finalCorners,
-                needsManualCrop = detectionFailed,
-                detectionStatus = finalStatus,
-                detectionConfidence = finalConfidence,
-                filter = prefs.defaultScanFilter,
-                scanMode = scanMode
-            )
-
             var wasRetake = false
             var isMulti = false
-            _uiState.update { state ->
-                wasRetake = state.isRetakingCurrentPage
-                isMulti = state.isMultiPageMode
-                val openManualCropImmediately = detectionFailed && (wasRetake || !isMulti)
-                val infoMessage = if (openManualCropImmediately) {
-                    "Could not clearly detect paper edges — drag the 4 corners to adjust."
+            try {
+                val prefs = preferencesRepository.preferencesFlow.first()
+                val scanMode = _uiState.value.scanMode
+                val decoded = imageProcessingService.decodeFileScaled(file.absolutePath, maxDimension = 1800)
+
+                val (detectedCorners, status, confidence) = if (decoded != null) {
+                    try {
+                        imageProcessingService.detectSmartCornersWithAi(decoded, scanMode)
+                    } finally {
+                        if (!decoded.isRecycled) decoded.recycle()
+                    }
                 } else {
-                    null
+                    Triple(QuadGeometry.defaultInsetCorners(), DocumentDetectionStatus.DETECTION_FAILED_FALLBACK, 0f)
                 }
-                if (state.isRetakingCurrentPage && state.selectedIndex in state.pages.indices) {
-                    val mutable = state.pages.toMutableList()
-                    mutable[state.selectedIndex] = draft
-                    state.copy(
-                        pages = mutable,
-                        isRetakingCurrentPage = false,
-                        isCropMode = openManualCropImmediately,
-                        errorMessage = infoMessage
-                    )
+
+                val cleanFilter = if (prefs.defaultScanFilter == ScanFilter.ORIGINAL) {
+                    ScanFilter.AUTO_ENHANCE
                 } else {
-                    val updated = state.pages + draft
-                    state.copy(
-                        pages = updated,
-                        selectedIndex = updated.lastIndex,
-                        isRetakingCurrentPage = false,
-                        isCropMode = openManualCropImmediately,
-                        errorMessage = infoMessage
-                    )
+                    prefs.defaultScanFilter
                 }
+
+                // Always keep rawImagePath pointing to the original uncropped photo so Crop can fine-tune later
+                val draft = DraftScanPage(
+                    id = UUID.randomUUID().toString(),
+                    rawImagePath = file.absolutePath,
+                    previewImagePath = file.absolutePath,
+                    corners = detectedCorners,
+                    needsManualCrop = false,
+                    detectionStatus = status,
+                    detectionConfidence = confidence,
+                    filter = cleanFilter,
+                    scanMode = scanMode
+                )
+
+                _uiState.update { state ->
+                    wasRetake = state.isRetakingCurrentPage
+                    isMulti = state.isMultiPageMode
+                    if (state.isRetakingCurrentPage && state.selectedIndex in state.pages.indices) {
+                        val mutable = state.pages.toMutableList()
+                        mutable[state.selectedIndex] = draft
+                        state.copy(
+                            pages = mutable,
+                            isRetakingCurrentPage = false,
+                            isCropMode = false,
+                            errorMessage = null
+                        )
+                    } else {
+                        val updated = state.pages + draft
+                        state.copy(
+                            pages = updated,
+                            selectedIndex = updated.lastIndex,
+                            isRetakingCurrentPage = false,
+                            isCropMode = false,
+                            errorMessage = null
+                        )
+                    }
+                }
+                renderActivePageBitmapsSync()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Post-capture AI auto-crop failed safely", e)
+                _uiState.update { it.copy(errorMessage = "Could not process photo. Please try again.") }
+            } finally {
+                _uiState.update { it.copy(isProcessingCapture = false) }
             }
-            resetStabilityAfterCapture()
-            refreshActivePageBitmaps()
             onComplete?.invoke(!wasRetake && isMulti)
         }
     }
@@ -339,76 +234,96 @@ class ScanSessionViewModel(
     fun importGalleryUris(uris: List<Uri>, onReady: () -> Unit) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            val prefs = preferencesRepository.preferencesFlow.first()
-            val scanMode = _uiState.value.scanMode
+            _uiState.update {
+                it.copy(
+                    isProcessingCapture = true,
+                    processingMessage = "Optimizing & detecting document...",
+                    errorMessage = null
+                )
+            }
             val newDrafts = mutableListOf<DraftScanPage>()
-            uris.forEach { uri ->
-                val targetFile = createTempCaptureFile()
-                runCatching {
-                    imageProcessingService.copyUriToFile(uri, targetFile)
-                    val decoded = imageProcessingService.decodeFileScaled(targetFile.absolutePath, 1600)
-                    val cropResult = if (decoded != null) {
-                        try {
-                            imageProcessingService.detectAndAutoCrop(
-                                bitmap = decoded,
-                                scanMode = scanMode,
-                                maxOutputDimension = 1400
-                            )
-                        } finally {
-                            if (!decoded.isRecycled) decoded.recycle()
-                        }
-                    } else {
-                        null
-                    }
-                    if (cropResult != null && !cropResult.croppedBitmap.isRecycled) {
-                        cropResult.croppedBitmap.recycle()
-                    }
-                    val status = cropResult?.status ?: DocumentDetectionStatus.DETECTION_FAILED_FALLBACK
-                    val needsCrop = status != DocumentDetectionStatus.AUTO_DETECTED
-                    newDrafts += DraftScanPage(
-                        id = UUID.randomUUID().toString(),
-                        rawImagePath = targetFile.absolutePath,
-                        previewImagePath = targetFile.absolutePath,
-                        corners = cropResult?.corners ?: QuadGeometry.defaultInsetCorners(),
-                        needsManualCrop = needsCrop,
-                        detectionStatus = status,
-                        detectionConfidence = cropResult?.confidence ?: 0f,
-                        filter = prefs.defaultScanFilter,
-                        scanMode = scanMode
-                    )
+            try {
+                val prefs = preferencesRepository.preferencesFlow.first()
+                val scanMode = _uiState.value.scanMode
+                val cleanFilter = if (prefs.defaultScanFilter == ScanFilter.ORIGINAL) {
+                    ScanFilter.AUTO_ENHANCE
+                } else {
+                    prefs.defaultScanFilter
                 }
+
+                uris.forEach { uri ->
+                    val targetFile = createTempCaptureFile()
+                    runCatching {
+                        imageProcessingService.copyUriToFile(uri, targetFile)
+                        val decoded = imageProcessingService.decodeFileScaled(targetFile.absolutePath, 1600)
+                        val (corners, status, confidence) = if (decoded != null) {
+                            try {
+                                imageProcessingService.detectSmartCornersWithAi(decoded, scanMode)
+                            } finally {
+                                if (!decoded.isRecycled) decoded.recycle()
+                            }
+                        } else {
+                            Triple(
+                                QuadGeometry.defaultInsetCorners(),
+                                DocumentDetectionStatus.DETECTION_FAILED_FALLBACK,
+                                0f
+                            )
+                        }
+
+                        // rawImagePath keeps the full uncropped original image for manual Crop re-editing
+                        newDrafts += DraftScanPage(
+                            id = UUID.randomUUID().toString(),
+                            rawImagePath = targetFile.absolutePath,
+                            previewImagePath = targetFile.absolutePath,
+                            corners = corners,
+                            needsManualCrop = false,
+                            detectionStatus = status,
+                            detectionConfidence = confidence,
+                            filter = cleanFilter,
+                            scanMode = scanMode
+                        )
+                    }.onFailure { err ->
+                        Log.w(TAG, "Skipping unreadable gallery image: $uri", err)
+                    }
+                }
+
+                if (newDrafts.isNotEmpty()) {
+                    _uiState.update { state ->
+                        val updated = state.pages + newDrafts
+                        state.copy(
+                            pages = updated,
+                            selectedIndex = if (state.pages.isEmpty()) 0 else state.pages.size,
+                            isRetakingCurrentPage = false,
+                            isCropMode = false,
+                            errorMessage = null,
+                            exportState = ExportUiState.Idle
+                        )
+                    }
+                    renderActivePageBitmapsSync()
+                } else {
+                    _uiState.update { it.copy(errorMessage = "Could not import selected images") }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Gallery AI auto-crop failed safely", e)
+                _uiState.update { it.copy(errorMessage = "Could not import selected images") }
+            } finally {
+                _uiState.update { it.copy(isProcessingCapture = false) }
             }
 
             if (newDrafts.isNotEmpty()) {
-                val firstNeedsCrop = newDrafts.first().needsManualCrop
-                _uiState.update { state ->
-                    val updated = state.pages + newDrafts
-                    state.copy(
-                        pages = updated,
-                        selectedIndex = if (state.pages.isEmpty()) 0 else state.pages.size,
-                        isRetakingCurrentPage = false,
-                        isCropMode = firstNeedsCrop,
-                        errorMessage = if (firstNeedsCrop) {
-                            "Could not clearly detect paper edges — drag the 4 corners to adjust."
-                        } else null,
-                        exportState = ExportUiState.Idle
-                    )
-                }
-                refreshActivePageBitmaps()
                 onReady()
-            } else {
-                _uiState.update { it.copy(errorMessage = "Could not import selected images") }
             }
         }
     }
 
     fun selectPage(index: Int) {
         if (index !in _uiState.value.pages.indices) return
-        val page = _uiState.value.pages[index]
         _uiState.update {
             it.copy(
                 selectedIndex = index,
-                isCropMode = page.needsManualCrop,
+                isCropMode = false,
                 quickOcrText = "",
                 quickOcrError = null
             )
@@ -428,27 +343,12 @@ class ScanSessionViewModel(
     }
 
     fun prepareRetakeCurrentPage() {
-        stabilityTracker.reset()
         _uiState.update {
             it.copy(
                 isRetakingCurrentPage = true,
                 isCropMode = false,
-                stabilityProgress = 0f,
-                autoCaptureTrigger = 0L,
-                isCaptureInProgress = false
+                isProcessingCapture = false
             )
-        }
-    }
-
-    fun ensureCropModeIfNeededOnEditorOpen() {
-        val page = _uiState.value.activePage ?: return
-        if (page.needsManualCrop && !_uiState.value.isCropMode) {
-            _uiState.update {
-                it.copy(
-                    isCropMode = true,
-                    errorMessage = "Could not clearly detect paper edges — drag the 4 corners to adjust."
-                )
-            }
         }
     }
 
@@ -473,44 +373,37 @@ class ScanSessionViewModel(
     fun autoDetectActiveCorners() {
         val page = _uiState.value.activePage ?: return
         viewModelScope.launch {
-            val cached = cachedRawBitmap?.takeIf { cachedRawPath == page.rawImagePath && !it.isRecycled }
-            val bmp = cached ?: imageProcessingService.decodeFileScaled(page.rawImagePath, 1600) ?: return@launch
-            val shouldRecycle = bmp !== cached
-            val cropResult = try {
-                imageProcessingService.detectAndAutoCrop(
-                    bitmap = bmp,
-                    scanMode = page.scanMode,
-                    maxOutputDimension = 1400
+            _uiState.update {
+                it.copy(
+                    isProcessingCapture = true,
+                    processingMessage = "Detecting document edges..."
                 )
-            } finally {
-                if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
             }
-            if (!cropResult.croppedBitmap.isRecycled) {
-                cropResult.croppedBitmap.recycle()
-            }
+            try {
+                val cached = cachedRawBitmap?.takeIf { cachedRawPath == page.rawImagePath && !it.isRecycled }
+                val bmp = cached ?: imageProcessingService.decodeFileScaled(page.rawImagePath, 1600) ?: return@launch
+                val shouldRecycle = bmp !== cached
+                val (corners, status, confidence) = try {
+                    imageProcessingService.detectSmartCornersWithAi(bmp, page.scanMode)
+                } finally {
+                    if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
+                }
 
-            if (cropResult.isAutoDetected) {
                 updateActivePage {
                     it.copy(
-                        corners = cropResult.corners,
+                        corners = corners,
                         needsManualCrop = false,
-                        detectionStatus = cropResult.status,
-                        detectionConfidence = cropResult.confidence
+                        detectionStatus = status,
+                        detectionConfidence = confidence
                     )
                 }
                 _uiState.update { it.copy(errorMessage = null) }
-            } else {
-                updateActivePage {
-                    it.copy(
-                        corners = cropResult.corners,
-                        needsManualCrop = true,
-                        detectionStatus = cropResult.status,
-                        detectionConfidence = cropResult.confidence
-                    )
-                }
-                _uiState.update {
-                    it.copy(errorMessage = "Edges unclear — reset to safe default corners. Drag handles to adjust.")
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Re-detect edges failed safely", e)
+            } finally {
+                _uiState.update { it.copy(isProcessingCapture = false) }
             }
         }
     }
@@ -540,8 +433,7 @@ class ScanSessionViewModel(
     }
 
     fun refreshActivePageBitmaps() {
-        val page = _uiState.value.activePage
-        if (page == null) {
+        if (_uiState.value.activePage == null) {
             _editorPreviewBitmap.value = null
             _cropSourceBitmap.value = null
             cachedRawPath = null
@@ -550,14 +442,29 @@ class ScanSessionViewModel(
         }
         previewJob?.cancel()
         previewJob = viewModelScope.launch {
-            _uiState.update { it.copy(isRenderingPreview = true) }
+            renderActivePageBitmapsSync()
+        }
+    }
+
+    private suspend fun renderActivePageBitmapsSync() {
+        val page = _uiState.value.activePage
+        if (page == null) {
+            _editorPreviewBitmap.value = null
+            _cropSourceBitmap.value = null
+            cachedRawPath = null
+            cachedRawBitmap = null
+            return
+        }
+        _uiState.update { it.copy(isRenderingPreview = true) }
+        try {
             val rawBmp = cachedRawBitmap?.takeIf {
                 cachedRawPath == page.rawImagePath && !it.isRecycled
-            } ?: imageProcessingService.decodeFileScaled(page.rawImagePath, maxDimension = 1300)?.also {
+            } ?: imageProcessingService.decodeFileScaled(page.rawImagePath, maxDimension = 1400)?.also {
                 cachedRawPath = page.rawImagePath
                 cachedRawBitmap = it
             }
 
+            // cropSourceBitmap always holds the uncropped original photo for Crop re-editing
             _cropSourceBitmap.value = rawBmp
             val rendered = if (rawBmp != null && !rawBmp.isRecycled) {
                 imageProcessingService.renderEditedFromBitmap(
@@ -572,6 +479,7 @@ class ScanSessionViewModel(
                 null
             }
             _editorPreviewBitmap.value = rendered
+        } finally {
             _uiState.update { it.copy(isRenderingPreview = false) }
         }
     }
@@ -662,6 +570,8 @@ class ScanSessionViewModel(
                 cachedRawPath = null
                 cachedRawBitmap = null
                 onExported(savedDoc)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(exportState = ExportUiState.Error(e.message ?: "Failed to export PDF"))
@@ -677,7 +587,6 @@ class ScanSessionViewModel(
     }
 
     fun clearSession() {
-        stabilityTracker.reset()
         _uiState.value.pages.forEach { runCatching { File(it.rawImagePath).delete() } }
         _uiState.value = ScanSessionUiState(hasFrontCamera = _uiState.value.hasFrontCamera)
         _editorPreviewBitmap.value = null

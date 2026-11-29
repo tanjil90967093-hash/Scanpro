@@ -135,10 +135,6 @@ fun ScanEditorScreen(
 
     val activePage = uiState.activePage
 
-    LaunchedEffect(activePage?.id) {
-        scanViewModel.ensureCropModeIfNeededOnEditorOpen()
-    }
-
     BackHandler(enabled = uiState.isCropMode) {
         scanViewModel.toggleCropMode(false)
     }

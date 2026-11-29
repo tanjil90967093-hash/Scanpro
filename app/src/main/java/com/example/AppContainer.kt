@@ -7,6 +7,7 @@ import com.example.data.repository.DocumentRepository
 import com.example.service.ImageProcessingService
 import com.example.service.OcrService
 import com.example.service.PdfService
+import com.example.service.ai.GeminiDocumentCornerDetector
 import com.example.service.scanner.DocumentAutoCropper
 import com.example.service.scanner.DocumentDetectorService
 
@@ -17,8 +18,14 @@ class AppContainer(context: Context) {
     val preferencesRepository: PreferencesRepository by lazy { PreferencesRepository(appContext) }
     val documentDetectorService: DocumentDetectorService by lazy { DocumentDetectorService() }
     val documentAutoCropper: DocumentAutoCropper by lazy { DocumentAutoCropper(documentDetectorService) }
+    val geminiDocumentCornerDetector: GeminiDocumentCornerDetector by lazy { GeminiDocumentCornerDetector() }
     val imageProcessingService: ImageProcessingService by lazy {
-        ImageProcessingService(appContext, documentDetectorService, documentAutoCropper)
+        ImageProcessingService(
+            context = appContext,
+            documentDetectorService = documentDetectorService,
+            documentAutoCropper = documentAutoCropper,
+            geminiCornerDetector = geminiDocumentCornerDetector
+        )
     }
     val pdfService: PdfService by lazy { PdfService(appContext) }
     val ocrService: OcrService by lazy { OcrService(pdfService) }

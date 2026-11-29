@@ -2,26 +2,19 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.util.Size as AndroidSize
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -50,7 +43,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Collections
@@ -60,6 +52,7 @@ import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Highlight
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -73,7 +66,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,9 +74,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -97,27 +87,18 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import com.example.domain.model.QuadPoints
 import com.example.domain.model.ScanMode
-import com.example.service.scanner.DetectionQualityState
-import com.example.service.scanner.DocumentDetectorService
-import com.example.service.scanner.OpenCvInitializer
 import com.example.ui.theme.ScanLaserGlow
 import com.example.ui.viewmodel.FlashOption
 import com.example.ui.viewmodel.ScanSessionViewModel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import java.io.File
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 @Composable
 fun ScannerScreen(
     scanViewModel: ScanSessionViewModel,
-    documentDetectorService: DocumentDetectorService,
     onBack: () -> Unit,
     onOpenEditor: () -> Unit,
     modifier: Modifier = Modifier
@@ -152,30 +133,18 @@ fun ScannerScreen(
     }
 
     LaunchedEffect(Unit) {
-        OpenCvInitializer.ensureInitialized()
         if (!hasCameraPermission) {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
-    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
-    DisposableEffect(Unit) {
-        onDispose { analysisExecutor.shutdown() }
-    }
-
     var camera by remember { mutableStateOf<Camera?>(null) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
-    var isCapturing by remember { mutableStateOf(false) }
-    val lastAnalysisMs = remember { AtomicLong(0L) }
+    var isTakingPhoto by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
 
     var previewWidthPx by remember { mutableIntStateOf(0) }
     var previewHeightPx by remember { mutableIntStateOf(0) }
-    val currentPreviewWidth by rememberUpdatedState(previewWidthPx)
-    val currentPreviewHeight by rememberUpdatedState(previewHeightPx)
-    val currentUseFront by rememberUpdatedState(uiState.useFrontCamera)
-    val currentScanMode by rememberUpdatedState(uiState.scanMode)
-    val currentIsCapturing by rememberUpdatedState(isCapturing)
 
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     LaunchedEffect(focusPoint) {
@@ -185,12 +154,12 @@ fun ScannerScreen(
         }
     }
 
+    val isBusy = isTakingPhoto || uiState.isProcessingCapture
+
     val performCapture: () -> Unit = {
         val capture = imageCapture
-        if (capture != null && !isCapturing && !uiState.isCaptureInProgress && hasCameraPermission && cameraError == null) {
-            isCapturing = true
-            scanViewModel.setCaptureInProgress(true)
-            val capturedImageQuad = uiState.liveImageQuad
+        if (capture != null && !isBusy && hasCameraPermission && cameraError == null) {
+            isTakingPhoto = true
             val outFile = scanViewModel.createTempCaptureFile()
             val opts = ImageCapture.OutputFileOptions.Builder(outFile).build()
             runCatching {
@@ -199,12 +168,8 @@ fun ScannerScreen(
                     ContextCompat.getMainExecutor(context),
                     object : ImageCapture.OnImageSavedCallback {
                         override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                            scanViewModel.onPhotoCaptured(
-                                file = outFile,
-                                capturedImageQuadHint = capturedImageQuad
-                            ) { stayInScannerForMultiPage ->
-                                isCapturing = false
-                                scanViewModel.setCaptureInProgress(false)
+                            isTakingPhoto = false
+                            scanViewModel.onPhotoCaptured(file = outFile) { stayInScannerForMultiPage ->
                                 if (!stayInScannerForMultiPage) {
                                     onOpenEditor()
                                 }
@@ -212,27 +177,14 @@ fun ScannerScreen(
                         }
 
                         override fun onError(exception: ImageCaptureException) {
-                            isCapturing = false
-                            scanViewModel.resetStabilityAfterCapture()
+                            isTakingPhoto = false
                             cameraError = exception.message ?: "Capture failed"
                         }
                     }
                 )
             }.onFailure { err ->
-                isCapturing = false
-                scanViewModel.resetStabilityAfterCapture()
+                isTakingPhoto = false
                 cameraError = err.message ?: "Capture failed"
-            }
-        }
-    }
-
-    // Consume single-shot auto-capture trigger cleanly so returning to ScannerScreen never replays capture
-    LaunchedEffect(uiState.autoCaptureTrigger, uiState.autoCaptureEnabled) {
-        val triggerId = uiState.autoCaptureTrigger
-        if (triggerId > 0L) {
-            scanViewModel.consumeAutoCaptureTrigger(triggerId)
-            if (uiState.autoCaptureEnabled && !isCapturing && !uiState.isCaptureInProgress) {
-                performCapture()
             }
         }
     }
@@ -307,56 +259,16 @@ fun ScannerScreen(
                                 else -> error("No camera hardware available on this device")
                             }
 
-                            val analysisResolutionSelector = ResolutionSelector.Builder()
-                                .setResolutionStrategy(
-                                    ResolutionStrategy(
-                                        AndroidSize(1280, 720),
-                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                                    )
-                                )
-                                .build()
-
                             val preview = Preview.Builder().build().apply {
                                 surfaceProvider = previewView.surfaceProvider
                             }
                             val capture = ImageCapture.Builder()
                                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                                 .build()
-                            val analysis = ImageAnalysis.Builder()
-                                .setResolutionSelector(analysisResolutionSelector)
-                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                .build()
-                                .apply {
-                                    setAnalyzer(analysisExecutor) { imageProxy ->
-                                        try {
-                                            if (!currentIsCapturing) {
-                                                val now = System.currentTimeMillis()
-                                                val prevMs = lastAnalysisMs.get()
-                                                if (now - prevMs >= 110L && lastAnalysisMs.compareAndSet(prevMs, now)) {
-                                                    val detection = documentDetectorService.analyzeCameraFrame(
-                                                        imageProxy = imageProxy,
-                                                        isFrontCamera = currentUseFront,
-                                                        previewWidth = currentPreviewWidth,
-                                                        previewHeight = currentPreviewHeight,
-                                                        scanMode = currentScanMode
-                                                    )
-                                                    previewView.post {
-                                                        if (!currentIsCapturing) {
-                                                            scanViewModel.onFrameAnalyzed(detection, now)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } finally {
-                                            imageProxy.close()
-                                        }
-                                    }
-                                }
 
                             val groupBuilder = UseCaseGroup.Builder()
                                 .addUseCase(preview)
                                 .addUseCase(capture)
-                                .addUseCase(analysis)
                             previewView.viewPort?.let { groupBuilder.setViewPort(it) }
 
                             provider.unbindAll()
@@ -403,10 +315,8 @@ fun ScannerScreen(
                     }
             )
 
-            ScannerOverlayCanvas(
+            CleanViewfinderGuideOverlay(
                 scanMode = uiState.scanMode,
-                detectedQuad = uiState.livePreviewQuad,
-                qualityState = uiState.detectionQuality,
                 focusPoint = focusPoint,
                 modifier = Modifier.fillMaxSize()
             )
@@ -426,7 +336,7 @@ fun ScannerScreen(
             )
         }
 
-        // Top Controls + Detection Guidance Pill
+        // Top Bar Controls
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -443,6 +353,7 @@ fun ScannerScreen(
             ) {
                 IconButton(
                     onClick = onBack,
+                    enabled = !isBusy,
                     modifier = Modifier.testTag("scanner_back_btn")
                 ) {
                     Icon(
@@ -452,70 +363,34 @@ fun ScannerScreen(
                     )
                 }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                // Single vs Multi-Page toggle chip
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (uiState.isMultiPageMode) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        Color.White.copy(alpha = 0.16f)
+                    },
+                    modifier = Modifier
+                        .testTag("scanner_multipage_toggle_btn")
+                        .clickable(enabled = !isBusy) { scanViewModel.toggleMultiPageMode() }
                 ) {
-                    // Auto-capture toggle chip
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (uiState.autoCaptureEnabled) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            Color.White.copy(alpha = 0.16f)
-                        },
-                        modifier = Modifier
-                            .testTag("scanner_auto_toggle_btn")
-                            .clickable { scanViewModel.toggleAutoCapture() }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (uiState.autoCaptureEnabled) "Auto" else "Manual",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White
-                            )
-                        }
-                    }
-
-                    // Single vs Multi-Page toggle chip
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (uiState.isMultiPageMode) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            Color.White.copy(alpha = 0.16f)
-                        },
-                        modifier = Modifier
-                            .testTag("scanner_multipage_toggle_btn")
-                            .clickable { scanViewModel.toggleMultiPageMode() }
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Layers,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (uiState.isMultiPageMode) "Multi" else "Single",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Filled.Layers,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (uiState.isMultiPageMode) "Multi-Page" else "Single Page",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White
+                        )
                     }
                 }
 
@@ -523,6 +398,7 @@ fun ScannerScreen(
                     if (uiState.hasFrontCamera) {
                         IconButton(
                             onClick = { scanViewModel.toggleCameraLens() },
+                            enabled = !isBusy,
                             modifier = Modifier.testTag("scanner_switch_camera_btn")
                         ) {
                             Icon(
@@ -535,6 +411,7 @@ fun ScannerScreen(
 
                     IconButton(
                         onClick = { scanViewModel.cycleFlashOption() },
+                        enabled = !isBusy,
                         modifier = Modifier.testTag("scanner_flash_btn")
                     ) {
                         val flashIcon = when (uiState.flashOption) {
@@ -563,7 +440,7 @@ fun ScannerScreen(
                         color = if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.14f),
                         modifier = Modifier
                             .testTag("scanner_mode_${mode.name.lowercase()}")
-                            .clickable { scanViewModel.setScanMode(mode) }
+                            .clickable(enabled = !isBusy) { scanViewModel.setScanMode(mode) }
                     ) {
                         Text(
                             text = mode.label,
@@ -577,26 +454,10 @@ fun ScannerScreen(
             }
 
             if (hasCameraPermission && cameraError == null) {
-                val statusText = when {
-                    uiState.isRetakingCurrentPage -> "Retake Page ${uiState.selectedIndex + 1}"
-                    uiState.detectionQuality == DetectionQualityState.LOW_LIGHT ->
-                        "Low light — tap Flash or Torch"
-                    uiState.detectionQuality == DetectionQualityState.BLURRY ->
-                        "Hold steady — focusing..."
-                    uiState.detectionQuality == DetectionQualityState.STABILIZING ->
-                        if (uiState.autoCaptureEnabled) "Document detected — hold steady..." else "Document detected — tap capture"
-                    uiState.detectionQuality == DetectionQualityState.LOCKED ->
-                        "Capturing document..."
-                    uiState.detectionQuality == DetectionQualityState.ALIGNING ->
-                        "Align document edges cleanly"
-                    else -> "Point at document, or tap shutter anytime"
-                }
-                val statusColor = when (uiState.detectionQuality) {
-                    DetectionQualityState.STABILIZING,
-                    DetectionQualityState.LOCKED -> ScanLaserGlow
-                    DetectionQualityState.LOW_LIGHT,
-                    DetectionQualityState.BLURRY -> Color(0xFFFBBF24)
-                    else -> Color.White.copy(alpha = 0.88f)
+                val hintText = if (uiState.isRetakingCurrentPage) {
+                    "Retake Page ${uiState.selectedIndex + 1} — AI will auto-crop after capture"
+                } else {
+                    "Frame document inside guides & tap shutter"
                 }
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -604,9 +465,9 @@ fun ScannerScreen(
                     modifier = Modifier.align(Alignment.CenterHorizontally)
                 ) {
                     Text(
-                        text = statusText,
+                        text = hintText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = statusColor,
+                        color = Color.White.copy(alpha = 0.9f),
                         modifier = Modifier
                             .testTag("scanner_status_label")
                             .padding(horizontal = 12.dp, vertical = 5.dp)
@@ -638,7 +499,7 @@ fun ScannerScreen(
                             color = if (active) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.18f),
                             modifier = Modifier
                                 .testTag("scanner_zoom_${zoom}")
-                                .clickable { scanViewModel.setZoomRatio(zoom) }
+                                .clickable(enabled = !isBusy) { scanViewModel.setZoomRatio(zoom) }
                         ) {
                             Text(
                                 text = "${zoom}x",
@@ -656,13 +517,12 @@ fun ScannerScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Gallery Import
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
                         .testTag("scanner_gallery_btn")
-                        .clickable {
+                        .clickable(enabled = !isBusy) {
                             galleryLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
@@ -690,23 +550,10 @@ fun ScannerScreen(
                     )
                 }
 
-                // Manual Capture Shutter + Real-Time Auto-Capture Progress Ring
                 Box(
                     modifier = Modifier.size(84.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (uiState.autoCaptureEnabled && uiState.stabilityProgress > 0f) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            drawArc(
-                                color = ScanLaserGlow,
-                                startAngle = -90f,
-                                sweepAngle = 360f * uiState.stabilityProgress,
-                                useCenter = false,
-                                style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
-                            )
-                        }
-                    }
-
                     Box(
                         modifier = Modifier
                             .size(72.dp)
@@ -714,9 +561,9 @@ fun ScannerScreen(
                             .border(3.5.dp, Color.White, CircleShape)
                             .padding(6.dp)
                             .clip(CircleShape)
-                            .background(if (isCapturing) ScanLaserGlow else MaterialTheme.colorScheme.primary)
+                            .background(if (isBusy) ScanLaserGlow else MaterialTheme.colorScheme.primary)
                             .testTag("scanner_capture_btn")
-                            .clickable(enabled = !isCapturing && hasCameraPermission && cameraError == null) {
+                            .clickable(enabled = !isBusy && hasCameraPermission && cameraError == null) {
                                 performCapture()
                             },
                         contentAlignment = Alignment.Center
@@ -730,7 +577,6 @@ fun ScannerScreen(
                     }
                 }
 
-                // Multi-page stack & Next to Editor
                 AnimatedVisibility(visible = uiState.pages.isNotEmpty()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -738,7 +584,7 @@ fun ScannerScreen(
                             .clip(RoundedCornerShape(16.dp))
                             .background(MaterialTheme.colorScheme.primary)
                             .testTag("scanner_next_editor_btn")
-                            .clickable(onClick = onOpenEditor)
+                            .clickable(enabled = !isBusy, onClick = onOpenEditor)
                             .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
                         val lastPath = uiState.pages.lastOrNull()?.rawImagePath
@@ -778,108 +624,65 @@ fun ScannerScreen(
 }
 
 @Composable
-private fun ScannerOverlayCanvas(
+private fun CleanViewfinderGuideOverlay(
     scanMode: ScanMode,
-    detectedQuad: QuadPoints?,
-    qualityState: DetectionQualityState,
     focusPoint: Offset?,
     modifier: Modifier = Modifier
 ) {
-    // 8 normalized scalar Animatables (tlX, tlY, trX, trY, brX, brY, blX, blY) for 60fps glide
-    val animCoords = remember { List(8) { Animatable(0f) } }
-    var hasInitializedAnim by remember { mutableStateOf(false) }
-
-    LaunchedEffect(detectedQuad) {
-        if (detectedQuad == null) {
-            hasInitializedAnim = false
-            return@LaunchedEffect
-        }
-        val targets = listOf(
-            detectedQuad.topLeft.x, detectedQuad.topLeft.y,
-            detectedQuad.topRight.x, detectedQuad.topRight.y,
-            detectedQuad.bottomRight.x, detectedQuad.bottomRight.y,
-            detectedQuad.bottomLeft.x, detectedQuad.bottomLeft.y
-        )
-        if (!hasInitializedAnim) {
-            // Snap on initial appearance so the polygon does not sweep in from (0, 0)
-            targets.forEachIndexed { idx, value -> animCoords[idx].snapTo(value) }
-            hasInitializedAnim = true
-        } else {
-            val spec = tween<Float>(durationMillis = 90, easing = LinearOutSlowInEasing)
-            coroutineScope {
-                targets.forEachIndexed { idx, value ->
-                    launch { animCoords[idx].animateTo(value, spec) }
-                }
-            }
-        }
-    }
-
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
 
-        if (detectedQuad != null && hasInitializedAnim) {
-            val outlineColor = when (qualityState) {
-                DetectionQualityState.STABILIZING,
-                DetectionQualityState.LOCKED -> ScanLaserGlow
-                DetectionQualityState.BLURRY,
-                DetectionQualityState.LOW_LIGHT -> Color(0xFFFBBF24)
-                else -> Color(0xFF6EE7B7)
+        when (scanMode) {
+            ScanMode.ID_CARD, ScanMode.PASSPORT -> {
+                val boxW = w * 0.82f
+                val ratio = if (scanMode == ScanMode.ID_CARD) 1f / 1.586f else 1f / 1.42f
+                val boxH = boxW * ratio
+                val left = (w - boxW) / 2f
+                val top = (h - boxH) / 2f
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.50f),
+                    topLeft = Offset(left, top),
+                    size = Size(boxW, boxH),
+                    cornerRadius = CornerRadius(14.dp.toPx()),
+                    style = Stroke(width = 1.75.dp.toPx())
+                )
             }
-
-            val p0 = Offset(animCoords[0].value * w, animCoords[1].value * h)
-            val p1 = Offset(animCoords[2].value * w, animCoords[3].value * h)
-            val p2 = Offset(animCoords[4].value * w, animCoords[5].value * h)
-            val p3 = Offset(animCoords[6].value * w, animCoords[7].value * h)
-
-            val path = Path().apply {
-                moveTo(p0.x, p0.y)
-                lineTo(p1.x, p1.y)
-                lineTo(p2.x, p2.y)
-                lineTo(p3.x, p3.y)
-                close()
+            ScanMode.RECEIPT -> {
+                val boxW = w * 0.62f
+                val boxH = h * 0.62f
+                val left = (w - boxW) / 2f
+                val top = (h - boxH) / 2f
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.45f),
+                    topLeft = Offset(left, top),
+                    size = Size(boxW, boxH),
+                    cornerRadius = CornerRadius(10.dp.toPx()),
+                    style = Stroke(width = 1.75.dp.toPx())
+                )
             }
-            drawPath(
-                path = path,
-                color = outlineColor.copy(alpha = if (qualityState == DetectionQualityState.LOCKED) 0.22f else 0.14f)
-            )
-            drawPath(
-                path = path,
-                color = outlineColor,
-                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-            )
-            listOf(p0, p1, p2, p3).forEach { corner ->
-                drawCircle(color = Color.White, radius = 6.dp.toPx(), center = corner)
-                drawCircle(color = outlineColor, radius = 4.dp.toPx(), center = corner)
-            }
-        }
+            ScanMode.DOCUMENT -> {
+                // Static corner reticles only — no shaky polygon chasing
+                val left = w * 0.10f
+                val right = w * 0.90f
+                val top = h * 0.20f
+                val bottom = h * 0.74f
+                val len = 24.dp.toPx()
+                val stroke = 2.5.dp.toPx()
+                val guideColor = Color.White.copy(alpha = 0.52f)
 
-        // Draw subtle mode-specific alignment guide for specialized formats
-        if (scanMode == ScanMode.ID_CARD || scanMode == ScanMode.PASSPORT) {
-            val boxW = w * 0.82f
-            val ratio = if (scanMode == ScanMode.ID_CARD) 1f / 1.586f else 1f / 1.42f
-            val boxH = boxW * ratio
-            val left = (w - boxW) / 2f
-            val top = (h - boxH) / 2f
-            drawRoundRect(
-                color = Color.White.copy(alpha = 0.45f),
-                topLeft = Offset(left, top),
-                size = Size(boxW, boxH),
-                cornerRadius = CornerRadius(14.dp.toPx()),
-                style = Stroke(width = 1.5.dp.toPx())
-            )
-        } else if (scanMode == ScanMode.RECEIPT) {
-            val boxW = w * 0.62f
-            val boxH = h * 0.62f
-            val left = (w - boxW) / 2f
-            val top = (h - boxH) / 2f
-            drawRoundRect(
-                color = Color.White.copy(alpha = 0.4f),
-                topLeft = Offset(left, top),
-                size = Size(boxW, boxH),
-                cornerRadius = CornerRadius(10.dp.toPx()),
-                style = Stroke(width = 1.5.dp.toPx())
-            )
+                drawLine(guideColor, Offset(left, top), Offset(left + len, top), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(left, top), Offset(left, top + len), stroke, StrokeCap.Round)
+
+                drawLine(guideColor, Offset(right, top), Offset(right - len, top), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(right, top), Offset(right, top + len), stroke, StrokeCap.Round)
+
+                drawLine(guideColor, Offset(right, bottom), Offset(right - len, bottom), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(right, bottom), Offset(right, bottom - len), stroke, StrokeCap.Round)
+
+                drawLine(guideColor, Offset(left, bottom), Offset(left + len, bottom), stroke, StrokeCap.Round)
+                drawLine(guideColor, Offset(left, bottom), Offset(left, bottom - len), stroke, StrokeCap.Round)
+            }
         }
 
         if (focusPoint != null) {
@@ -929,7 +732,7 @@ private fun CameraUnavailableFallback(
                 )
                 Text(
                     text = errorMessage
-                        ?: "Allow camera access to scan documents live, or import photos directly from your Gallery.",
+                        ?: "Allow camera access to scan documents, or import photos directly from your Gallery.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White.copy(alpha = 0.8f)
                 )
@@ -941,7 +744,7 @@ private fun CameraUnavailableFallback(
                 }
                 OutlinedButton(
                     onClick = onPickFromGallery,
-                    colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(
+                    colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = Color.White
                     )
                 ) {
