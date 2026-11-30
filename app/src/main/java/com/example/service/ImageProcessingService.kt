@@ -179,9 +179,8 @@ class ImageProcessingService(
 
     /**
      * Post-capture AI Smart Auto-Crop pipeline on an already-upright [bitmap]:
-     * 1. Queries Gemini vision (Firebase AI Logic + App Check) for exact 4 outer corners.
-     * 2. Falls back cleanly to on-device OpenCV or safe default inset corners while returning
-     *    explicit diagnostic status so the caller knows whether AI or fallback ran.
+     * 1. Queries the Gemini REST API (`gemini-2.5-flash`) for exact 4 outer corners.
+     * 2. Falls back cleanly to on-device edge detection or a centered inset crop so the app never crashes.
      */
     suspend fun detectSmartCornersWithAi(
         bitmap: Bitmap,
@@ -194,7 +193,7 @@ class ImageProcessingService(
                     status = DocumentDetectionStatus.AUTO_DETECTED,
                     confidence = 0.96f,
                     source = DetectionSource.GEMINI_AI,
-                    diagnostic = "AI Smart Crop (Gemini Vision)"
+                    diagnostic = "AI Smart Crop (Gemini)"
                 )
             }
             is GeminiCornerResult.FallbackRequired -> {
@@ -220,7 +219,7 @@ class ImageProcessingService(
                         status = fallbackResult.status,
                         confidence = fallbackResult.confidence,
                         source = DetectionSource.DEFAULT_INSET_FALLBACK,
-                        diagnostic = "Default crop (${aiResult.reason}) — tap Crop to adjust"
+                        diagnostic = "Centered fallback crop (${aiResult.reason}) — tap Crop to adjust"
                     )
                 }
             }

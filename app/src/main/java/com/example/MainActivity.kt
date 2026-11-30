@@ -64,7 +64,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.domain.model.ScanMode
-import com.example.service.ai.configureAppCheck
 import com.example.service.scanner.OpenCvInitializer
 import com.example.ui.components.MainTab
 import com.example.ui.components.ScanProBottomBar
@@ -93,7 +92,6 @@ import com.example.ui.viewmodel.ScanSessionViewModel
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureAppCheck(this, intent)
         OpenCvInitializer.ensureInitialized()
         enableEdgeToEdge()
         setContent {
