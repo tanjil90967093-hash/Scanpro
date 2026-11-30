@@ -244,9 +244,11 @@ class DocumentDetectorService {
         val softwareSource = ensureSoftwareArgbBitmap(source) ?: return null
         val shouldRecycleSource = softwareSource !== source
 
-        val ordered = QuadGeometry.orderCorners(
-            listOf(corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft)
-        ) ?: corners
+        val ordered = QuadGeometry.ensureClockwiseOrOrderInPixels(
+            quad = corners,
+            imageWidth = softwareSource.width,
+            imageHeight = softwareSource.height
+        )
 
         val srcMat = Mat()
         val srcPoints = MatOfPoint2f()
@@ -259,10 +261,10 @@ class DocumentDetectorService {
             val w = softwareSource.width.toDouble()
             val h = softwareSource.height.toDouble()
 
-            val tl = Point(ordered.topLeft.x * w, ordered.topLeft.y * h)
-            val tr = Point(ordered.topRight.x * w, ordered.topRight.y * h)
-            val br = Point(ordered.bottomRight.x * w, ordered.bottomRight.y * h)
-            val bl = Point(ordered.bottomLeft.x * w, ordered.bottomLeft.y * h)
+            val tl = Point((ordered.topLeft.x * w).coerceIn(0.0, w - 1.0), (ordered.topLeft.y * h).coerceIn(0.0, h - 1.0))
+            val tr = Point((ordered.topRight.x * w).coerceIn(0.0, w - 1.0), (ordered.topRight.y * h).coerceIn(0.0, h - 1.0))
+            val br = Point((ordered.bottomRight.x * w).coerceIn(0.0, w - 1.0), (ordered.bottomRight.y * h).coerceIn(0.0, h - 1.0))
+            val bl = Point((ordered.bottomLeft.x * w).coerceIn(0.0, w - 1.0), (ordered.bottomLeft.y * h).coerceIn(0.0, h - 1.0))
 
             val widthTop = hypot(tr.x - tl.x, tr.y - tl.y)
             val widthBottom = hypot(br.x - bl.x, br.y - bl.y)
@@ -284,9 +286,9 @@ class DocumentDetectorService {
             srcPoints.fromArray(tl, tr, br, bl)
             dstPoints.fromArray(
                 Point(0.0, 0.0),
-                Point(outWidth.toDouble(), 0.0),
-                Point(outWidth.toDouble(), outHeight.toDouble()),
-                Point(0.0, outHeight.toDouble())
+                Point(outWidth.toDouble() - 1.0, 0.0),
+                Point(outWidth.toDouble() - 1.0, outHeight.toDouble() - 1.0),
+                Point(0.0, outHeight.toDouble() - 1.0)
             )
 
             val matrix = Imgproc.getPerspectiveTransform(srcPoints, dstPoints)

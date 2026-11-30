@@ -79,12 +79,14 @@ class DocumentAutoCropper(
             val (finalCorners, status, confidence) = when {
                 resolvedDetection != null && resolvedDetection.confidence >= DEFAULT_CONFIDENCE_THRESHOLD -> {
                     val ordered = QuadGeometry.orderCorners(
-                        listOf(
+                        points = listOf(
                             resolvedDetection.quad.topLeft,
                             resolvedDetection.quad.topRight,
                             resolvedDetection.quad.bottomRight,
                             resolvedDetection.quad.bottomLeft
-                        )
+                        ),
+                        imageWidth = workingSource.width,
+                        imageHeight = workingSource.height
                     ) ?: fallbackCorners
                     Triple(ordered, DocumentDetectionStatus.AUTO_DETECTED, resolvedDetection.confidence)
                 }
@@ -138,12 +140,13 @@ class DocumentAutoCropper(
             return source
         }
 
-        val ordered = QuadGeometry.orderCorners(
-            listOf(corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft)
-        ) ?: corners
-
         val workingSource = ensureSafeWorkingBitmap(source, maxOutputDimension)
         val shouldRecycleWorking = workingSource !== source
+        val ordered = QuadGeometry.ensureClockwiseOrOrderInPixels(
+            quad = corners,
+            imageWidth = workingSource.width,
+            imageHeight = workingSource.height
+        )
 
         return try {
             detectorService.warpPerspectiveOpenCv(workingSource, ordered, maxOutputDimension)?.let {

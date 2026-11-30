@@ -90,6 +90,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.example.domain.model.DetectionSource
 import com.example.domain.model.DocumentFolder
 import com.example.domain.model.NormalizedPoint
 import com.example.domain.model.OcrScript
@@ -210,6 +211,54 @@ fun ScanEditorScreen(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(if (uiState.isCropMode) "Apply" else "Save PDF")
+                }
+            }
+        }
+
+        if (activePage != null && !uiState.isCropMode && activePage.detectionDiagnostic.isNotBlank()) {
+            val isAi = activePage.detectionSource == DetectionSource.GEMINI_AI
+            Surface(
+                color = if (isAi) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                } else {
+                    MaterialTheme.colorScheme.secondaryContainer
+                },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("editor_detection_status_banner")
+                    .clickable { scanViewModel.toggleCropMode(true) }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = if (isAi) Icons.Filled.AutoFixHigh else Icons.Filled.Crop,
+                            contentDescription = null,
+                            tint = if (isAi) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = activePage.detectionDiagnostic,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isAi) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Adjust",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
         }

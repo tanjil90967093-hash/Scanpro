@@ -54,44 +54,122 @@ object QuadGeometry {
     }
 
     /**
-     * Orders 4 arbitrary normalized points clockwise around their centroid, then shifts cyclically
-     * so index 0 is the top-left corner (TL -> TR -> BR -> BL). Prevents bowtie twists even on
-     * tilted or diamond-oriented documents.
+     * Orders 4 arbitrary normalized points consistently as [topLeft, topRight, bottomRight, bottomLeft].
+     * When [imageWidth] and [imageHeight] are provided, ordering runs in true pixel coordinates so
+     * portrait/landscape aspect ratios do not skew corner selection on tilted pages.
      */
-    fun orderCorners(points: List<NormalizedPoint>): QuadPoints? {
+    fun orderCorners(
+        points: List<NormalizedPoint>,
+        imageWidth: Int = 1000,
+        imageHeight: Int = 1000
+    ): QuadPoints? {
+        return orderCornersInPixelSpace(points, imageWidth, imageHeight)
+    }
+
+    /**
+     * Orders 4 arbitrary normalized [0..1] points in true pixel coordinates (`x in 0..imageWidth`,
+     * `y in 0..imageHeight`) as `[topLeft, topRight, bottomRight, bottomLeft]`.
+     */
+    fun orderCornersInPixelSpace(
+        points: List<NormalizedPoint>,
+        imageWidth: Int,
+        imageHeight: Int
+    ): QuadPoints? {
         if (points.size != 4) return null
+        val w = imageWidth.coerceAtLeast(1).toFloat()
+        val h = imageHeight.coerceAtLeast(1).toFloat()
+
         val clamped = points.map {
             NormalizedPoint(it.x.coerceIn(0f, 1f), it.y.coerceIn(0f, 1f))
         }
 
-        // Verify all 4 points are distinct
+        // Verify all 4 points are distinct in normalized space
         for (i in 0 until 4) {
             for (j in i + 1 until 4) {
                 if (distance(clamped[i], clamped[j]) < 0.005f) return null
             }
         }
 
-        val cx = clamped.sumOf { it.x.toDouble() } / 4.0
-        val cy = clamped.sumOf { it.y.toDouble() } / 4.0
+        // Convert to true pixel coordinates (px in 0..w, py in 0..h)
+        data class PxPt(val norm: NormalizedPoint, val px: Float, val py: Float)
+        val pxPts = clamped.map { PxPt(it, it.x * w, it.y * h) }
 
-        // Sort clockwise in image coordinates (+x right, +y down)
-        val clockwise = clamped.sortedBy { pt ->
-            atan2((pt.y - cy), (pt.x - cx))
+        // Primary upright / tilted (<45 deg) top-2 / bottom-2 heuristic in pixel space:
+        // avoids aspect-ratio distortion when a portrait page is tilted 15-35 degrees.
+        val byY = pxPts.sortedBy { it.py }
+        val topTwo = byY.take(2).sortedBy { it.px }
+        val bottomTwo = byY.drop(2).sortedBy { it.px }
+        val yOrderedCandidate = QuadPoints(
+            topLeft = topTwo[0].norm,
+            topRight = topTwo[1].norm,
+            bottomRight = bottomTwo[1].norm,
+            bottomLeft = bottomTwo[0].norm
+        )
+        val yOrderedNormPts = listOf(
+            yOrderedCandidate.topLeft,
+            yOrderedCandidate.topRight,
+            yOrderedCandidate.bottomRight,
+            yOrderedCandidate.bottomLeft
+        )
+        if (isClockwiseConvex(yOrderedNormPts)) {
+            return yOrderedCandidate
         }
 
-        // Verify consistent winding and pick top-left as the vertex closest to (0, 0) / min(x+y)
+        // Fallback for >45-degree diamond orientations: centroid clockwise angle + pixel min(px + py)
+        val cx = pxPts.sumOf { it.px.toDouble() } / 4.0
+        val cy = pxPts.sumOf { it.py.toDouble() } / 4.0
+        val clockwise = pxPts.sortedBy { pt ->
+            atan2((pt.py - cy), (pt.px - cx))
+        }
         val tlIndex = clockwise.indices.minByOrNull { idx ->
             val p = clockwise[idx]
-            p.x + p.y
+            p.px + p.py
         } ?: return null
 
-        val ordered = List(4) { offset -> clockwise[(tlIndex + offset) % 4] }
+        val ordered = List(4) { offset -> clockwise[(tlIndex + offset) % 4].norm }
         return QuadPoints(
             topLeft = ordered[0],
             topRight = ordered[1],
             bottomRight = ordered[2],
             bottomLeft = ordered[3]
         )
+    }
+
+    /**
+     * Preserves an already-valid clockwise convex [QuadPoints] (for example from Gemini vision or
+     * manual user corner dragging), reverses if wound counter-clockwise around the same corners, or
+     * falls back to [orderCornersInPixelSpace] if twisted.
+     */
+    fun ensureClockwiseOrOrderInPixels(
+        quad: QuadPoints,
+        imageWidth: Int,
+        imageHeight: Int
+    ): QuadPoints {
+        val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
+        if (isClockwiseConvex(pts)) return quad
+        val reversed = listOf(quad.topLeft, quad.bottomLeft, quad.bottomRight, quad.topRight)
+        if (isClockwiseConvex(reversed)) {
+            return QuadPoints(
+                topLeft = reversed[0],
+                topRight = reversed[1],
+                bottomRight = reversed[2],
+                bottomLeft = reversed[3]
+            )
+        }
+        return orderCornersInPixelSpace(pts, imageWidth, imageHeight) ?: quad
+    }
+
+    private fun isClockwiseConvex(pts: List<NormalizedPoint>): Boolean {
+        if (pts.size != 4) return false
+        for (i in 0 until 4) {
+            val a = pts[i]
+            val b = pts[(i + 1) % 4]
+            val c = pts[(i + 2) % 4]
+            // In image coordinates (+x right, +y down), clockwise turns have positive 2D cross product
+            val cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            if (cross <= 0.0002f) return false
+        }
+        return true
     }
 
     fun validateDocumentQuad(

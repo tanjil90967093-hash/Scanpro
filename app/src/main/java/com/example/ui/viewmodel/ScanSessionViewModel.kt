@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
 import com.example.data.local.PreferencesRepository
 import com.example.data.repository.DocumentRepository
+import com.example.domain.model.DetectionSource
 import com.example.domain.model.DocumentDetectionStatus
 import com.example.domain.model.DraftScanPage
 import com.example.domain.model.OcrScript
@@ -164,16 +165,25 @@ class ScanSessionViewModel(
             try {
                 val prefs = preferencesRepository.preferencesFlow.first()
                 val scanMode = _uiState.value.scanMode
+
+                // 1. Bake EXIF orientation into the saved JPEG FIRST so Gemini, warp, and Crop share identical upright dimensions
+                imageProcessingService.normalizeImageFileOrientation(file, maxDimension = 2400)
                 val decoded = imageProcessingService.decodeFileScaled(file.absolutePath, maxDimension = 1800)
 
-                val (detectedCorners, status, confidence) = if (decoded != null) {
+                val outcome = if (decoded != null) {
                     try {
                         imageProcessingService.detectSmartCornersWithAi(decoded, scanMode)
                     } finally {
                         if (!decoded.isRecycled) decoded.recycle()
                     }
                 } else {
-                    Triple(QuadGeometry.defaultInsetCorners(), DocumentDetectionStatus.DETECTION_FAILED_FALLBACK, 0f)
+                    com.example.service.SmartDetectionOutcome(
+                        corners = QuadGeometry.defaultInsetCorners(),
+                        status = DocumentDetectionStatus.DETECTION_FAILED_FALLBACK,
+                        confidence = 0f,
+                        source = DetectionSource.DEFAULT_INSET_FALLBACK,
+                        diagnostic = "Could not decode captured photo"
+                    )
                 }
 
                 val cleanFilter = if (prefs.defaultScanFilter == ScanFilter.ORIGINAL) {
@@ -182,15 +192,17 @@ class ScanSessionViewModel(
                     prefs.defaultScanFilter
                 }
 
-                // Always keep rawImagePath pointing to the original uncropped photo so Crop can fine-tune later
+                // Always keep rawImagePath pointing to the upright uncropped photo so Crop can fine-tune later
                 val draft = DraftScanPage(
                     id = UUID.randomUUID().toString(),
                     rawImagePath = file.absolutePath,
                     previewImagePath = file.absolutePath,
-                    corners = detectedCorners,
+                    corners = outcome.corners,
                     needsManualCrop = false,
-                    detectionStatus = status,
-                    detectionConfidence = confidence,
+                    detectionStatus = outcome.status,
+                    detectionConfidence = outcome.confidence,
+                    detectionSource = outcome.source,
+                    detectionDiagnostic = outcome.diagnostic,
                     filter = cleanFilter,
                     scanMode = scanMode
                 )
@@ -256,29 +268,33 @@ class ScanSessionViewModel(
                     runCatching {
                         imageProcessingService.copyUriToFile(uri, targetFile)
                         val decoded = imageProcessingService.decodeFileScaled(targetFile.absolutePath, 1600)
-                        val (corners, status, confidence) = if (decoded != null) {
+                        val outcome = if (decoded != null) {
                             try {
                                 imageProcessingService.detectSmartCornersWithAi(decoded, scanMode)
                             } finally {
                                 if (!decoded.isRecycled) decoded.recycle()
                             }
                         } else {
-                            Triple(
-                                QuadGeometry.defaultInsetCorners(),
-                                DocumentDetectionStatus.DETECTION_FAILED_FALLBACK,
-                                0f
+                            com.example.service.SmartDetectionOutcome(
+                                corners = QuadGeometry.defaultInsetCorners(),
+                                status = DocumentDetectionStatus.DETECTION_FAILED_FALLBACK,
+                                confidence = 0f,
+                                source = DetectionSource.DEFAULT_INSET_FALLBACK,
+                                diagnostic = "Could not decode selected photo"
                             )
                         }
 
-                        // rawImagePath keeps the full uncropped original image for manual Crop re-editing
+                        // rawImagePath keeps the upright uncropped original image for manual Crop re-editing
                         newDrafts += DraftScanPage(
                             id = UUID.randomUUID().toString(),
                             rawImagePath = targetFile.absolutePath,
                             previewImagePath = targetFile.absolutePath,
-                            corners = corners,
+                            corners = outcome.corners,
                             needsManualCrop = false,
-                            detectionStatus = status,
-                            detectionConfidence = confidence,
+                            detectionStatus = outcome.status,
+                            detectionConfidence = outcome.confidence,
+                            detectionSource = outcome.source,
+                            detectionDiagnostic = outcome.diagnostic,
                             filter = cleanFilter,
                             scanMode = scanMode
                         )
@@ -383,7 +399,7 @@ class ScanSessionViewModel(
                 val cached = cachedRawBitmap?.takeIf { cachedRawPath == page.rawImagePath && !it.isRecycled }
                 val bmp = cached ?: imageProcessingService.decodeFileScaled(page.rawImagePath, 1600) ?: return@launch
                 val shouldRecycle = bmp !== cached
-                val (corners, status, confidence) = try {
+                val outcome = try {
                     imageProcessingService.detectSmartCornersWithAi(bmp, page.scanMode)
                 } finally {
                     if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
@@ -391,10 +407,12 @@ class ScanSessionViewModel(
 
                 updateActivePage {
                     it.copy(
-                        corners = corners,
+                        corners = outcome.corners,
                         needsManualCrop = false,
-                        detectionStatus = status,
-                        detectionConfidence = confidence
+                        detectionStatus = outcome.status,
+                        detectionConfidence = outcome.confidence,
+                        detectionSource = outcome.source,
+                        detectionDiagnostic = outcome.diagnostic
                     )
                 }
                 _uiState.update { it.copy(errorMessage = null) }

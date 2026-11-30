@@ -10,10 +10,12 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.media.ExifInterface
 import android.net.Uri
+import com.example.domain.model.DetectionSource
 import com.example.domain.model.DocumentDetectionStatus
 import com.example.domain.model.QuadPoints
 import com.example.domain.model.ScanFilter
 import com.example.domain.model.ScanMode
+import com.example.service.ai.GeminiCornerResult
 import com.example.service.ai.GeminiDocumentCornerDetector
 import com.example.service.scanner.DocumentAutoCropper
 import com.example.service.scanner.DocumentCropResult
@@ -27,6 +29,14 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+data class SmartDetectionOutcome(
+    val corners: QuadPoints,
+    val status: DocumentDetectionStatus,
+    val confidence: Float,
+    val source: DetectionSource,
+    val diagnostic: String
+)
+
 class ImageProcessingService(
     private val context: Context,
     private val documentDetectorService: DocumentDetectorService = DocumentDetectorService(),
@@ -35,14 +45,62 @@ class ImageProcessingService(
 ) {
 
     suspend fun copyUriToFile(uri: Uri, targetFile: File): File = withContext(Dispatchers.IO) {
-        val bitmap = decodeUriOriented(uri, maxDimension = 2200)
+        val bitmap = decodeUriOriented(uri, maxDimension = 2400)
             ?: error("Could not decode selected image")
-        FileOutputStream(targetFile).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        try {
+            FileOutputStream(targetFile).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
+            }
+            runCatching {
+                val exif = ExifInterface(targetFile.absolutePath)
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                exif.saveAttributes()
+            }
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
-        bitmap.recycle()
         targetFile
     }
+
+    /**
+     * Applies camera/EXIF rotation directly to [file] BEFORE Gemini detection or cropping so the
+     * stored image is permanently upright in true width x height pixel orientation.
+     */
+    suspend fun normalizeImageFileOrientation(file: File, maxDimension: Int = 2400): Boolean =
+        withContext(Dispatchers.IO) {
+            if (!file.exists()) return@withContext false
+            val exif = runCatching { ExifInterface(file.absolutePath) }.getOrNull()
+            val orientation = exif?.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            ) ?: ExifInterface.ORIENTATION_NORMAL
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val needsRotation = orientation != ExifInterface.ORIENTATION_NORMAL &&
+                orientation != ExifInterface.ORIENTATION_UNDEFINED
+            val needsScale = max(bounds.outWidth, bounds.outHeight) > maxDimension
+            if (!needsRotation && !needsScale) return@withContext true
+
+            val upright = decodeFileScaled(file.absolutePath, maxDimension = maxDimension)
+                ?: return@withContext false
+            try {
+                FileOutputStream(file).use { out ->
+                    upright.compress(Bitmap.CompressFormat.JPEG, 94, out)
+                }
+                runCatching {
+                    val savedExif = ExifInterface(file.absolutePath)
+                    savedExif.setAttribute(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL.toString()
+                    )
+                    savedExif.saveAttributes()
+                }
+                true
+            } finally {
+                if (!upright.isRecycled) upright.recycle()
+            }
+        }
 
     suspend fun decodeFileScaled(path: String, maxDimension: Int = 2000): Bitmap? =
         withContext(Dispatchers.IO) {
@@ -120,32 +178,53 @@ class ImageProcessingService(
     }
 
     /**
-     * Post-capture AI Smart Auto-Crop pipeline:
-     * 1. Queries Gemini vision (Firebase AI Logic) for exact 4 outer normalized corners.
-     * 2. Falls back cleanly to on-device OpenCV or a safe default inset crop if offline, timed out, or unclear.
+     * Post-capture AI Smart Auto-Crop pipeline on an already-upright [bitmap]:
+     * 1. Queries Gemini vision (Firebase AI Logic + App Check) for exact 4 outer corners.
+     * 2. Falls back cleanly to on-device OpenCV or safe default inset corners while returning
+     *    explicit diagnostic status so the caller knows whether AI or fallback ran.
      */
     suspend fun detectSmartCornersWithAi(
         bitmap: Bitmap,
         scanMode: ScanMode = ScanMode.DOCUMENT
-    ): Triple<QuadPoints, DocumentDetectionStatus, Float> {
-        val aiCorners = geminiCornerDetector.detectCorners(bitmap, scanMode)
-        if (aiCorners != null) {
-            return Triple(aiCorners, DocumentDetectionStatus.AUTO_DETECTED, 0.96f)
+    ): SmartDetectionOutcome {
+        return when (val aiResult = geminiCornerDetector.detectCornersDetailed(bitmap, scanMode)) {
+            is GeminiCornerResult.Success -> {
+                SmartDetectionOutcome(
+                    corners = aiResult.corners,
+                    status = DocumentDetectionStatus.AUTO_DETECTED,
+                    confidence = 0.96f,
+                    source = DetectionSource.GEMINI_AI,
+                    diagnostic = "AI Smart Crop (Gemini Vision)"
+                )
+            }
+            is GeminiCornerResult.FallbackRequired -> {
+                val fallbackResult = detectAndAutoCrop(
+                    bitmap = bitmap,
+                    scanMode = scanMode,
+                    maxOutputDimension = 1400
+                )
+                if (!fallbackResult.croppedBitmap.isRecycled) {
+                    fallbackResult.croppedBitmap.recycle()
+                }
+                if (fallbackResult.isAutoDetected) {
+                    SmartDetectionOutcome(
+                        corners = fallbackResult.corners,
+                        status = fallbackResult.status,
+                        confidence = fallbackResult.confidence,
+                        source = DetectionSource.OPENCV_FALLBACK,
+                        diagnostic = "On-device edge crop (${aiResult.reason})"
+                    )
+                } else {
+                    SmartDetectionOutcome(
+                        corners = fallbackResult.corners,
+                        status = fallbackResult.status,
+                        confidence = fallbackResult.confidence,
+                        source = DetectionSource.DEFAULT_INSET_FALLBACK,
+                        diagnostic = "Default crop (${aiResult.reason}) — tap Crop to adjust"
+                    )
+                }
+            }
         }
-
-        val fallbackResult = detectAndAutoCrop(
-            bitmap = bitmap,
-            scanMode = scanMode,
-            maxOutputDimension = 1400
-        )
-        if (!fallbackResult.croppedBitmap.isRecycled) {
-            fallbackResult.croppedBitmap.recycle()
-        }
-        return Triple(
-            fallbackResult.corners,
-            fallbackResult.status,
-            fallbackResult.confidence
-        )
     }
 
     /**

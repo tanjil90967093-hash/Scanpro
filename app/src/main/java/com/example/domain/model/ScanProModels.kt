@@ -73,6 +73,12 @@ enum class DocumentDetectionStatus {
     DETECTION_FAILED_FALLBACK
 }
 
+enum class DetectionSource {
+    GEMINI_AI,
+    OPENCV_FALLBACK,
+    DEFAULT_INSET_FALLBACK
+}
+
 data class DraftScanPage(
     val id: String,
     val rawImagePath: String,
@@ -81,6 +87,8 @@ data class DraftScanPage(
     val needsManualCrop: Boolean = false,
     val detectionStatus: DocumentDetectionStatus = DocumentDetectionStatus.AUTO_DETECTED,
     val detectionConfidence: Float = 1.0f,
+    val detectionSource: DetectionSource = DetectionSource.DEFAULT_INSET_FALLBACK,
+    val detectionDiagnostic: String = "",
     val rotationDegrees: Int = 0,
     val filter: ScanFilter = ScanFilter.MAGIC_COLOR,
     val brightness: Float = 0f,
