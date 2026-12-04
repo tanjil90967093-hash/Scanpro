@@ -46,7 +46,7 @@ jobs:
       - name: Prepare debug keystore & secrets placeholder
         run: |
           if [ ! -f .env.example ]; then
-            touch .env.example
+            echo "GEMINI_API_KEY=PASTE_YOUR_GEMINI_API_KEY_HERE" > .env.example
           fi
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
@@ -65,10 +65,14 @@ jobs:
           fi
 
       - name: Run unit tests
-        run: gradle :app:testDebugUnitTest --tests com.example.ScanProUnitTest --no-daemon --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+        env:
+          GRADLE_OPTS: "-Djava.awt.headless=true -Dfile.encoding=UTF-8"
+        run: gradle :app:testDebugUnitTest --tests com.example.ScanProUnitTest --no-daemon --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Djava.awt.headless=true -Dfile.encoding=UTF-8"
 
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+        env:
+          GRADLE_OPTS: "-Djava.awt.headless=true -Dfile.encoding=UTF-8"
+        run: gradle assembleDebug --no-daemon --console=plain --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Djava.awt.headless=true -Dfile.encoding=UTF-8"
 
       - name: Verify Debug APK exists
         run: |
