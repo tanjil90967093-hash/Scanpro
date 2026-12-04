@@ -364,12 +364,21 @@ fun ScanEditorScreen(
                             .testTag("editor_page_thumb_$index")
                             .clickable { scanViewModel.selectPage(index) }
                     ) {
-                        AsyncImage(
-                            model = File(page.rawImagePath),
-                            contentDescription = "Page ${index + 1}",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        if (selected && previewBitmap != null && !previewBitmap!!.isRecycled) {
+                            Image(
+                                bitmap = previewBitmap!!.asImageBitmap(),
+                                contentDescription = "Page ${index + 1}",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            AsyncImage(
+                                model = File(page.previewImagePath),
+                                contentDescription = "Page ${index + 1}",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                         Surface(
                             color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.6f),
                             shape = RoundedCornerShape(bottomEnd = 8.dp)

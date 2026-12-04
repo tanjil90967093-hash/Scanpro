@@ -3,24 +3,33 @@ package com.example
 import com.example.data.local.DocumentEntity
 import com.example.data.local.FolderEntity
 import com.example.data.local.toEntity
+import com.example.domain.model.CapturePreset
+import com.example.domain.model.IdPhotoAspect
 import com.example.domain.model.NormalizedPoint
 import com.example.domain.model.OcrScript
+import com.example.domain.model.PdfCompressionLevel
 import com.example.domain.model.PdfPageSize
 import com.example.domain.model.QuadPoints
 import com.example.domain.model.ScanFilter
 import com.example.domain.model.ScanMode
 import com.example.domain.model.ScannedDocument
+import com.example.service.OfficeExportService
 import com.example.service.ai.GeminiDocumentCornerDetector
+import com.example.service.ai.GeminiToolkitService
+import com.example.service.ai.StructuredOfficeContent
 import com.example.service.scanner.DetectionQualityState
 import com.example.service.scanner.DocumentStabilityTracker
 import com.example.service.scanner.QuadGeometry
 import com.example.service.scanner.ScoredQuadCandidate
+import com.example.ui.screens.ToolkitToolId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.util.zip.ZipInputStream
 
 class ScanProUnitTest {
 
@@ -519,5 +528,112 @@ class ScanProUnitTest {
         assertEquals(0.28f, ordered.topRight.y, 0.0001f)
         assertEquals(0.74f, ordered.bottomRight.x, 0.0001f)
         assertEquals(0.10f, ordered.bottomLeft.x, 0.0001f)
+    }
+
+    @Test
+    fun officeExportService_buildsValidOpenXmlArchivesForWordExcelAndPpt() {
+        val sample = StructuredOfficeContent(
+            title = "Q4 Invoice & Summary <2026>",
+            paragraphs = listOf("Total due: $450.00", "Thank you for your business."),
+            tableRows = listOf(listOf("Item", "Amount"), listOf("Scanner Paper", "450")),
+            slides = listOf("Executive Summary" to listOf("Revenue grew 22%", "Expenses reduced")),
+            engineLabel = "UnitTest"
+        )
+
+        fun collectZipPaths(bytes: ByteArray): Set<String> {
+            val paths = mutableSetOf<String>()
+            ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    paths.add(entry.name)
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+            return paths
+        }
+
+        val docxEntries = collectZipPaths(OfficeExportService.buildDocxBytes(sample))
+        assertTrue(docxEntries.containsAll(listOf("[Content_Types].xml", "_rels/.rels", "word/document.xml")))
+
+        val xlsxEntries = collectZipPaths(OfficeExportService.buildXlsxBytes(sample))
+        assertTrue(
+            xlsxEntries.containsAll(
+                listOf("[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/worksheets/sheet1.xml", "xl/styles.xml")
+            )
+        )
+
+        val pptxEntries = collectZipPaths(OfficeExportService.buildPptxBytes(sample))
+        assertTrue(
+            pptxEntries.containsAll(
+                listOf("[Content_Types].xml", "_rels/.rels", "ppt/presentation.xml", "ppt/slides/slide1.xml")
+            )
+        )
+        assertEquals("A", OfficeExportService.columnLetters(0))
+        assertEquals("AA", OfficeExportService.columnLetters(26))
+        assertEquals("A &amp; B &lt;C&gt;", OfficeExportService.xmlEscape("A & B <C>"))
+    }
+
+    @Test
+    fun toolkitParsersAndEnums_coverAll26ToolsAndModes() {
+        assertEquals(26, ToolkitToolId.entries.size)
+        assertEquals(5, CapturePreset.entries.size)
+        assertEquals(3, IdPhotoAspect.entries.size)
+        assertEquals(3, PdfCompressionLevel.entries.size)
+
+        val formattedMath = GeminiToolkitService.formatOfflineFormulaText("x * y >= 10 -> alpha + beta")
+        assertTrue(formattedMath.contains("×"))
+        assertTrue(formattedMath.contains("≥"))
+        assertTrue(formattedMath.contains("→"))
+
+        val rows = GeminiToolkitService.parseRowsForSpreadsheet("Item | Qty | Price\nPen | 2 | 5")
+        assertEquals(2, rows.size)
+        assertEquals(listOf("Item", "Qty", "Price"), rows[0])
+
+        val slides = GeminiToolkitService.parseSlidesFromText("Deck", "• Point A\n• Point B\n• Point C")
+        assertEquals(1, slides.size)
+        assertEquals(listOf("Point A", "Point B", "Point C"), slides[0].second)
+    }
+
+    @Test
+    fun geminiDetector_resolvesDirectOrBuildConfigKeyAndValidatesTiltedPortraitQuadInPixels() {
+        assertEquals(
+            "secret-direct-key",
+            GeminiDocumentCornerDetector.resolveApiKey(
+                directKey = "secret-direct-key",
+                buildConfigKey = "secret-buildconfig-key"
+            )
+        )
+        assertEquals(
+            "secret-buildconfig-key",
+            GeminiDocumentCornerDetector.resolveApiKey(
+                directKey = "PASTE_YOUR_GEMINI_API_KEY_HERE",
+                buildConfigKey = "secret-buildconfig-key"
+            )
+        )
+        assertEquals(
+            "",
+            GeminiDocumentCornerDetector.resolveApiKey(
+                directKey = "PASTE_YOUR_GEMINI_API_KEY_HERE",
+                buildConfigKey = "PASTE_YOUR_GEMINI_API_KEY_HERE"
+            )
+        )
+
+        // Tilted notebook on a 1080x1920 portrait photo over patterned background
+        val tiltedNotebookJson = """
+            {
+              "top_left": [320, 140],
+              "top_right": [910, 290],
+              "bottom_right": [730, 890],
+              "bottom_left": [130, 740]
+            }
+        """.trimIndent()
+        val parsed = GeminiDocumentCornerDetector.parseCornersJson(
+            jsonString = tiltedNotebookJson,
+            imageWidth = 1080,
+            imageHeight = 1920
+        )
+        assertNotNull(parsed)
+        assertTrue(QuadGeometry.validateDocumentQuadInPixels(parsed!!, 1080, 1920))
     }
 }

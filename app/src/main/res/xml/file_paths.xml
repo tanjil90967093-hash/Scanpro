@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <files-path name="documents" path="documents/" />
+    <files-path name="office_exports" path="office_exports/" />
+    <files-path name="edited_images" path="edited_images/" />
     <cache-path name="shared_exports" path="exports/" />
+    <cache-path name="scan_drafts" path="scan_drafts/" />
 </paths>

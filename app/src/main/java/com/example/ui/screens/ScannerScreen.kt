@@ -454,10 +454,13 @@ fun ScannerScreen(
             }
 
             if (hasCameraPermission && cameraError == null) {
-                val hintText = if (uiState.isRetakingCurrentPage) {
-                    "Retake Page ${uiState.selectedIndex + 1} — AI will auto-crop after capture"
-                } else {
-                    "Frame document inside guides & tap shutter"
+                val hintText = when {
+                    uiState.isRetakingCurrentPage ->
+                        "Retake Page ${uiState.selectedIndex + 1} — AI will auto-crop after capture"
+                    uiState.capturePreset.badge.isNotBlank() ->
+                        "${uiState.capturePreset.badge} — Frame & tap shutter"
+                    else ->
+                        "Frame document inside guides & tap shutter"
                 }
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -587,7 +590,7 @@ fun ScannerScreen(
                             .clickable(enabled = !isBusy, onClick = onOpenEditor)
                             .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
-                        val lastPath = uiState.pages.lastOrNull()?.rawImagePath
+                        val lastPath = uiState.pages.lastOrNull()?.previewImagePath
                         if (lastPath != null) {
                             AsyncImage(
                                 model = File(lastPath),

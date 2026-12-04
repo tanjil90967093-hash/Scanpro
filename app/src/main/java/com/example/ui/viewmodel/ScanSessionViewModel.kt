@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
 import com.example.data.local.PreferencesRepository
 import com.example.data.repository.DocumentRepository
+import com.example.domain.model.CapturePreset
 import com.example.domain.model.DetectionSource
 import com.example.domain.model.DocumentDetectionStatus
 import com.example.domain.model.DraftScanPage
@@ -51,6 +52,7 @@ data class ScanSessionUiState(
     val pages: List<DraftScanPage> = emptyList(),
     val selectedIndex: Int = 0,
     val scanMode: ScanMode = ScanMode.DOCUMENT,
+    val capturePreset: CapturePreset = CapturePreset.STANDARD,
     val flashOption: FlashOption = FlashOption.AUTO,
     val zoomRatio: Float = 1f,
     val useFrontCamera: Boolean = false,
@@ -95,16 +97,22 @@ class ScanSessionViewModel(
     private var cachedRawPath: String? = null
     private var cachedRawBitmap: Bitmap? = null
 
-    fun startSession(mode: ScanMode = ScanMode.DOCUMENT, clearExisting: Boolean = false) {
+    fun startSession(
+        mode: ScanMode = ScanMode.DOCUMENT,
+        preset: CapturePreset = CapturePreset.STANDARD,
+        clearExisting: Boolean = false
+    ) {
         _uiState.update { current ->
             if (clearExisting) {
                 ScanSessionUiState(
                     scanMode = mode,
+                    capturePreset = preset,
                     hasFrontCamera = current.hasFrontCamera
                 )
             } else {
                 current.copy(
                     scanMode = mode,
+                    capturePreset = preset,
                     isRetakingCurrentPage = false,
                     isProcessingCapture = false,
                     exportState = ExportUiState.Idle
@@ -115,6 +123,10 @@ class ScanSessionViewModel(
 
     fun setScanMode(mode: ScanMode) {
         _uiState.update { it.copy(scanMode = mode) }
+    }
+
+    fun setCapturePreset(preset: CapturePreset) {
+        _uiState.update { it.copy(capturePreset = preset) }
     }
 
     fun setCameraCapabilities(hasFront: Boolean) {
@@ -148,6 +160,17 @@ class ScanSessionViewModel(
         return File(documentRepository.draftDir, "cap_${UUID.randomUUID()}.jpg")
     }
 
+    private fun createTempPreviewFile(): File {
+        return File(documentRepository.draftDir, "prev_${UUID.randomUUID()}.jpg")
+    }
+
+    private fun deleteDraftFiles(page: DraftScanPage) {
+        runCatching { File(page.rawImagePath).delete() }
+        if (page.previewImagePath != page.rawImagePath) {
+            runCatching { File(page.previewImagePath).delete() }
+        }
+    }
+
     fun onPhotoCaptured(
         file: File,
         onComplete: ((isMultiPage: Boolean) -> Unit)? = null
@@ -165,17 +188,19 @@ class ScanSessionViewModel(
             try {
                 val prefs = preferencesRepository.preferencesFlow.first()
                 val scanMode = _uiState.value.scanMode
+                val capturePreset = _uiState.value.capturePreset
 
-                // 1. Bake EXIF orientation into the saved JPEG FIRST so Gemini, warp, and Crop share identical upright dimensions
+                // 1. Bake EXIF rotation (0/90/180/270) into the JPEG FIRST so Gemini, warp, and Crop match upright dimensions
                 imageProcessingService.normalizeImageFileOrientation(file, maxDimension = 2400)
                 val decoded = imageProcessingService.decodeFileScaled(file.absolutePath, maxDimension = 1800)
 
+                if (decoded != null && !decoded.isRecycled) {
+                    cachedRawPath = file.absolutePath
+                    cachedRawBitmap = decoded
+                }
+
                 val outcome = if (decoded != null) {
-                    try {
-                        imageProcessingService.detectSmartCornersWithAi(decoded, scanMode)
-                    } finally {
-                        if (!decoded.isRecycled) decoded.recycle()
-                    }
+                    imageProcessingService.detectSmartCornersWithAi(decoded, scanMode)
                 } else {
                     com.example.service.SmartDetectionOutcome(
                         corners = QuadGeometry.defaultInsetCorners(),
@@ -186,17 +211,41 @@ class ScanSessionViewModel(
                     )
                 }
 
-                val cleanFilter = if (prefs.defaultScanFilter == ScanFilter.ORIGINAL) {
-                    ScanFilter.AUTO_ENHANCE
-                } else {
-                    prefs.defaultScanFilter
+                val cleanFilter = when {
+                    capturePreset == CapturePreset.SLIDES -> ScanFilter.AUTO_ENHANCE
+                    capturePreset == CapturePreset.WHITEBOARD -> ScanFilter.MAGIC_COLOR
+                    capturePreset == CapturePreset.BOOK -> ScanFilter.MAGIC_COLOR
+                    prefs.defaultScanFilter == ScanFilter.ORIGINAL -> ScanFilter.AUTO_ENHANCE
+                    else -> prefs.defaultScanFilter
                 }
 
-                // Always keep rawImagePath pointing to the upright uncropped photo so Crop can fine-tune later
+                // 2. Immediately warp & enhance cropped document preview before opening Scan Editor
+                val previewFile = createTempPreviewFile()
+                val croppedEnhanced = if (decoded != null && !decoded.isRecycled) {
+                    imageProcessingService.renderEditedFromBitmap(
+                        source = decoded,
+                        corners = outcome.corners,
+                        rotationDegrees = 0,
+                        filter = cleanFilter,
+                        brightness = 0f,
+                        contrast = 1.0f,
+                        capturePreset = capturePreset
+                    ).also { rendered ->
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            java.io.FileOutputStream(previewFile).use { out ->
+                                rendered.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                            }
+                        }
+                    }
+                } else {
+                    null
+                }
+
+                // Always keep rawImagePath pointing to the upright uncropped original so Crop can fine-tune later
                 val draft = DraftScanPage(
                     id = UUID.randomUUID().toString(),
                     rawImagePath = file.absolutePath,
-                    previewImagePath = file.absolutePath,
+                    previewImagePath = if (croppedEnhanced != null) previewFile.absolutePath else file.absolutePath,
                     corners = outcome.corners,
                     needsManualCrop = false,
                     detectionStatus = outcome.status,
@@ -204,7 +253,8 @@ class ScanSessionViewModel(
                     detectionSource = outcome.source,
                     detectionDiagnostic = outcome.diagnostic,
                     filter = cleanFilter,
-                    scanMode = scanMode
+                    scanMode = scanMode,
+                    capturePreset = capturePreset
                 )
 
                 _uiState.update { state ->
@@ -212,6 +262,7 @@ class ScanSessionViewModel(
                     isMulti = state.isMultiPageMode
                     if (state.isRetakingCurrentPage && state.selectedIndex in state.pages.indices) {
                         val mutable = state.pages.toMutableList()
+                        deleteDraftFiles(mutable[state.selectedIndex])
                         mutable[state.selectedIndex] = draft
                         state.copy(
                             pages = mutable,
@@ -230,7 +281,12 @@ class ScanSessionViewModel(
                         )
                     }
                 }
-                renderActivePageBitmapsSync()
+                if (croppedEnhanced != null) {
+                    _cropSourceBitmap.value = decoded
+                    _editorPreviewBitmap.value = croppedEnhanced
+                } else {
+                    renderActivePageBitmapsSync()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -257,10 +313,13 @@ class ScanSessionViewModel(
             try {
                 val prefs = preferencesRepository.preferencesFlow.first()
                 val scanMode = _uiState.value.scanMode
-                val cleanFilter = if (prefs.defaultScanFilter == ScanFilter.ORIGINAL) {
-                    ScanFilter.AUTO_ENHANCE
-                } else {
-                    prefs.defaultScanFilter
+                val capturePreset = _uiState.value.capturePreset
+                val cleanFilter = when {
+                    capturePreset == CapturePreset.SLIDES -> ScanFilter.AUTO_ENHANCE
+                    capturePreset == CapturePreset.WHITEBOARD -> ScanFilter.MAGIC_COLOR
+                    capturePreset == CapturePreset.BOOK -> ScanFilter.MAGIC_COLOR
+                    prefs.defaultScanFilter == ScanFilter.ORIGINAL -> ScanFilter.AUTO_ENHANCE
+                    else -> prefs.defaultScanFilter
                 }
 
                 uris.forEach { uri ->
@@ -269,11 +328,7 @@ class ScanSessionViewModel(
                         imageProcessingService.copyUriToFile(uri, targetFile)
                         val decoded = imageProcessingService.decodeFileScaled(targetFile.absolutePath, 1600)
                         val outcome = if (decoded != null) {
-                            try {
-                                imageProcessingService.detectSmartCornersWithAi(decoded, scanMode)
-                            } finally {
-                                if (!decoded.isRecycled) decoded.recycle()
-                            }
+                            imageProcessingService.detectSmartCornersWithAi(decoded, scanMode)
                         } else {
                             com.example.service.SmartDetectionOutcome(
                                 corners = QuadGeometry.defaultInsetCorners(),
@@ -284,11 +339,36 @@ class ScanSessionViewModel(
                             )
                         }
 
+                        val previewFile = createTempPreviewFile()
+                        var previewReady = false
+                        if (decoded != null && !decoded.isRecycled) {
+                            val rendered = imageProcessingService.renderEditedFromBitmap(
+                                source = decoded,
+                                corners = outcome.corners,
+                                rotationDegrees = 0,
+                                filter = cleanFilter,
+                                brightness = 0f,
+                                contrast = 1.0f,
+                                capturePreset = capturePreset
+                            )
+                            try {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    java.io.FileOutputStream(previewFile).use { out ->
+                                        rendered.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                                    }
+                                }
+                                previewReady = true
+                            } finally {
+                                if (!rendered.isRecycled) rendered.recycle()
+                            }
+                            if (!decoded.isRecycled) decoded.recycle()
+                        }
+
                         // rawImagePath keeps the upright uncropped original image for manual Crop re-editing
                         newDrafts += DraftScanPage(
                             id = UUID.randomUUID().toString(),
                             rawImagePath = targetFile.absolutePath,
-                            previewImagePath = targetFile.absolutePath,
+                            previewImagePath = if (previewReady) previewFile.absolutePath else targetFile.absolutePath,
                             corners = outcome.corners,
                             needsManualCrop = false,
                             detectionStatus = outcome.status,
@@ -296,7 +376,8 @@ class ScanSessionViewModel(
                             detectionSource = outcome.source,
                             detectionDiagnostic = outcome.diagnostic,
                             filter = cleanFilter,
-                            scanMode = scanMode
+                            scanMode = scanMode,
+                            capturePreset = capturePreset
                         )
                     }.onFailure { err ->
                         Log.w(TAG, "Skipping unreadable gallery image: $uri", err)
@@ -334,6 +415,67 @@ class ScanSessionViewModel(
         }
     }
 
+    /**
+     * Opens an already-composed bitmap (e.g., ID Card Front+Back A4 sheet, ID Photo, or Restored Image)
+     * directly inside ScanEditorScreen as a clean, full-frame draft page ready for PDF export.
+     */
+    fun openPreparedBitmapInEditor(
+        bitmap: Bitmap,
+        mode: ScanMode = ScanMode.DOCUMENT,
+        diagnosticLabel: String = "Prepared page ready for PDF export",
+        onReady: () -> Unit
+    ) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isProcessingCapture = true,
+                    processingMessage = "Preparing Scan Editor...",
+                    errorMessage = null
+                )
+            }
+            try {
+                val targetFile = createTempCaptureFile()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    java.io.FileOutputStream(targetFile).use { out ->
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
+                    }
+                }
+                val draft = DraftScanPage(
+                    id = UUID.randomUUID().toString(),
+                    rawImagePath = targetFile.absolutePath,
+                    previewImagePath = targetFile.absolutePath,
+                    corners = QuadPoints.FULL,
+                    needsManualCrop = false,
+                    detectionStatus = DocumentDetectionStatus.AUTO_DETECTED,
+                    detectionConfidence = 1.0f,
+                    detectionSource = DetectionSource.GEMINI_AI,
+                    detectionDiagnostic = diagnosticLabel,
+                    filter = ScanFilter.ORIGINAL,
+                    scanMode = mode,
+                    capturePreset = CapturePreset.STANDARD
+                )
+                cachedRawPath = targetFile.absolutePath
+                cachedRawBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                _uiState.value = ScanSessionUiState(
+                    pages = listOf(draft),
+                    selectedIndex = 0,
+                    scanMode = mode,
+                    capturePreset = CapturePreset.STANDARD,
+                    hasFrontCamera = _uiState.value.hasFrontCamera
+                )
+                renderActivePageBitmapsSync()
+                onReady()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed opening prepared bitmap in editor", e)
+                _uiState.update { it.copy(errorMessage = "Unable to open prepared page") }
+            } finally {
+                _uiState.update { it.copy(isProcessingCapture = false) }
+            }
+        }
+    }
+
     fun selectPage(index: Int) {
         if (index !in _uiState.value.pages.indices) return
         _uiState.update {
@@ -351,7 +493,7 @@ class ScanSessionViewModel(
         val state = _uiState.value
         if (state.pages.isEmpty()) return
         val removed = state.pages[state.selectedIndex]
-        runCatching { File(removed.rawImagePath).delete() }
+        deleteDraftFiles(removed)
         val remaining = state.pages.toMutableList().apply { removeAt(state.selectedIndex) }
         val nextIndex = remaining.lastIndex.coerceAtLeast(0).coerceAtMost(state.selectedIndex)
         _uiState.update { it.copy(pages = remaining, selectedIndex = nextIndex, isCropMode = false) }
@@ -491,7 +633,8 @@ class ScanSessionViewModel(
                     rotationDegrees = page.rotationDegrees,
                     filter = page.filter,
                     brightness = page.brightness,
-                    contrast = page.contrast
+                    contrast = page.contrast,
+                    capturePreset = page.capturePreset
                 )
             } else {
                 null
@@ -547,7 +690,8 @@ class ScanSessionViewModel(
                         filter = page.filter,
                         brightness = page.brightness,
                         contrast = page.contrast,
-                        maxDimension = 1900
+                        maxDimension = 1900,
+                        capturePreset = page.capturePreset
                     )
                     if (bmp != null) renderedBitmaps.add(bmp)
                 }
@@ -578,7 +722,7 @@ class ScanSessionViewModel(
                     ocrScript = ocrScript
                 )
 
-                pagesSnapshot.forEach { runCatching { File(it.rawImagePath).delete() } }
+                pagesSnapshot.forEach { deleteDraftFiles(it) }
                 _uiState.value = ScanSessionUiState(
                     hasFrontCamera = _uiState.value.hasFrontCamera,
                     exportState = ExportUiState.Success(savedDoc)
@@ -605,7 +749,7 @@ class ScanSessionViewModel(
     }
 
     fun clearSession() {
-        _uiState.value.pages.forEach { runCatching { File(it.rawImagePath).delete() } }
+        _uiState.value.pages.forEach { deleteDraftFiles(it) }
         _uiState.value = ScanSessionUiState(hasFrontCamera = _uiState.value.hasFrontCamera)
         _editorPreviewBitmap.value = null
         _cropSourceBitmap.value = null

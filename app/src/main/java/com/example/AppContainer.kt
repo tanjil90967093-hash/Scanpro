@@ -6,8 +6,11 @@ import com.example.data.local.ScanProDatabase
 import com.example.data.repository.DocumentRepository
 import com.example.service.ImageProcessingService
 import com.example.service.OcrService
+import com.example.service.OfficeExportService
 import com.example.service.PdfService
+import com.example.service.PdfToolkitService
 import com.example.service.ai.GeminiDocumentCornerDetector
+import com.example.service.ai.GeminiToolkitService
 import com.example.service.scanner.DocumentAutoCropper
 import com.example.service.scanner.DocumentDetectorService
 
@@ -29,6 +32,9 @@ class AppContainer(context: Context) {
     }
     val pdfService: PdfService by lazy { PdfService(appContext) }
     val ocrService: OcrService by lazy { OcrService(pdfService) }
+    val geminiToolkitService: GeminiToolkitService by lazy { GeminiToolkitService(ocrService) }
+    val officeExportService: OfficeExportService by lazy { OfficeExportService(appContext) }
+    val pdfToolkitService: PdfToolkitService by lazy { PdfToolkitService(appContext) }
     val documentRepository: DocumentRepository by lazy {
         DocumentRepository(
             context = appContext,

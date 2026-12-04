@@ -18,6 +18,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -41,8 +42,9 @@ sealed interface GeminiCornerResult {
  * Direct Gemini REST API document corner detector (`gemini-2.5-flash`).
  *
  * Works standalone in built APKs without Firebase initialization.
- * Configure `GEMINI_API_KEY` in the **Secrets panel in AI Studio** (or `.env` for local builds),
- * which injects it cleanly into [BuildConfig.GEMINI_API_KEY] via the Secrets Gradle Plugin.
+ * Configure your key either:
+ * 1) Directly in [GEMINI_API_KEY] below for offline/standalone APK builds, OR
+ * 2) In the **Secrets panel in AI Studio** / `.env` (which populates `BuildConfig.GEMINI_API_KEY`).
  */
 class GeminiDocumentCornerDetector {
 
@@ -57,24 +59,38 @@ class GeminiDocumentCornerDetector {
         private const val READ_TIMEOUT_MS = 30_000
         private const val OVERALL_TIMEOUT_MS = 35_000L
 
-        // Reads GEMINI_API_KEY injected by the Secrets Gradle Plugin from AI Studio Secrets / .env
-        private val GEMINI_API_KEY: String = BuildConfig.GEMINI_API_KEY
+        // >>> PASTE YOUR GEMINI API KEY ON THE LINE BELOW FOR STANDALONE APK BUILDS <<<
+        const val GEMINI_API_KEY: String = "PASTE_YOUR_GEMINI_API_KEY_HERE"
+
+        fun resolveApiKey(
+            directKey: String = GEMINI_API_KEY,
+            buildConfigKey: String = BuildConfig.GEMINI_API_KEY
+        ): String {
+            val fromDirect = directKey.trim()
+            if (fromDirect.isNotEmpty() && fromDirect != PLACEHOLDER_KEY) {
+                return fromDirect
+            }
+            val fromBuildConfig = buildConfigKey.trim()
+            if (fromBuildConfig.isNotEmpty() && fromBuildConfig != PLACEHOLDER_KEY) {
+                return fromBuildConfig
+            }
+            return ""
+        }
 
         private const val SYSTEM_INSTRUCTION =
-            "You are a precision document boundary detector. " +
-                "Given an upright photo of a physical document, notebook, paper sheet, receipt, passport, or ID card, " +
-                "detect ONLY the EXACT 4 outermost corners of the document/notebook/paper boundary so a perspective warp " +
-                "can crop out the background and straighten it into a flat rectangle. " +
-                "Strictly ignore bedsheets, blankets, tables, desks, floor tiles, hands, fingers holding edges, shadows, " +
-                "and inner text boxes or printed graphics. " +
-                "Return ONLY valid JSON matching the schema with integer coordinates x (0=left to 1000=right) " +
-                "and y (0=top to 1000=bottom)."
+            "You are a precision document boundary detector like CamScanner. " +
+                "Given an upright photo of a physical document, notebook, book page, receipt, passport, or ID card " +
+                "(even when tilted, skewed, or placed over a patterned bedsheet, blanket, or desk), " +
+                "detect ONLY the EXACT 4 outer corners of the document/paper perimeter so a 4-point perspective warp " +
+                "can straighten it into a clean rectangle and crop away all surrounding background. " +
+                "Strictly ignore bedsheet patterns, cloth folds, blankets, tables, floor tiles, hands, shadows, and inner text/diagram boxes. " +
+                "Use upright image pixel axes normalized to 0..1000: x goes left (0) to right (1000), y goes top (0) to bottom (1000). " +
+                "Return ONLY valid JSON matching the schema with top_left, top_right, bottom_right, and bottom_left."
 
         /**
          * Parses Gemini JSON supporting both `{"top_left": {"x": 120, "y": 90}, ...}` and
-         * `{"top_left": [120, 90], ...}` on a 0..1000 scale, maps through image pixel dimensions
-         * ([imageWidth] x [imageHeight]), orders consistently as [topLeft, topRight, bottomRight, bottomLeft],
-         * and validates that the 4 corners form a valid non-degenerate quadrilateral.
+         * `{"top_left": [120, 90], ...}` on a 0..1000 scale, preserves upright clockwise order or
+         * reorders in true pixel space ([imageWidth] x [imageHeight]), and validates the quad in pixels.
          */
         fun parseCornersJson(
             jsonString: String,
@@ -95,7 +111,16 @@ class GeminiDocumentCornerDetector {
                 val bl = parseCornerElement(obj["bottom_left"]) ?: return null
 
                 val rawQuad = QuadPoints(topLeft = tl, topRight = tr, bottomRight = br, bottomLeft = bl)
-                val ordered = if (QuadGeometry.validateDocumentQuad(rawQuad, 0.04f, 0.99f)) {
+                val isUprightTopBottom = (tl.y + tr.y) < (bl.y + br.y)
+                val isValidRaw = isUprightTopBottom && QuadGeometry.validateDocumentQuadInPixels(
+                    quad = rawQuad,
+                    imageWidth = imageWidth,
+                    imageHeight = imageHeight,
+                    minAreaFraction = 0.04f,
+                    maxAreaFraction = 0.99f
+                )
+
+                val ordered = if (isValidRaw) {
                     QuadGeometry.ensureClockwiseOrOrderInPixels(rawQuad, imageWidth, imageHeight)
                 } else {
                     QuadGeometry.orderCornersInPixelSpace(
@@ -105,8 +130,10 @@ class GeminiDocumentCornerDetector {
                     ) ?: return null
                 }
 
-                if (!QuadGeometry.validateDocumentQuad(
+                if (!QuadGeometry.validateDocumentQuadInPixels(
                         quad = ordered,
+                        imageWidth = imageWidth,
+                        imageHeight = imageHeight,
                         minAreaFraction = 0.04f,
                         maxAreaFraction = 0.99f
                     )
@@ -156,9 +183,9 @@ class GeminiDocumentCornerDetector {
             return@withContext GeminiCornerResult.FallbackRequired("Invalid source image")
         }
 
-        val apiKey = GEMINI_API_KEY.trim()
-        if (apiKey.isBlank() || apiKey == PLACEHOLDER_KEY) {
-            Log.w(TAG, "GEMINI_API_KEY is not configured; set it in AI Studio Secrets or .env")
+        val apiKey = resolveApiKey()
+        if (apiKey.isBlank()) {
+            Log.w(TAG, "GEMINI_API_KEY is not configured; set it in GEMINI_API_KEY or AI Studio Secrets")
             return@withContext GeminiCornerResult.FallbackRequired("GEMINI_API_KEY not configured")
         }
 
@@ -169,7 +196,7 @@ class GeminiDocumentCornerDetector {
         try {
             val base64Jpeg = encodeBitmapBase64Jpeg(prepared)
             val modeHint = when (scanMode) {
-                ScanMode.DOCUMENT -> "a document page or notebook sheet"
+                ScanMode.DOCUMENT -> "a document page, notebook sheet, or book page"
                 ScanMode.ID_CARD -> "an ID card or rectangular card"
                 ScanMode.PASSPORT -> "a passport booklet or bio page"
                 ScanMode.RECEIPT -> "a paper receipt"
@@ -259,7 +286,13 @@ class GeminiDocumentCornerDetector {
             val candidates = root["candidates"]?.jsonArray ?: return null
             val first = candidates.firstOrNull()?.jsonObject ?: return null
             val parts = first["content"]?.jsonObject?.get("parts")?.jsonArray ?: return null
-            parts.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
+            val nonThoughtPart = parts.lastOrNull { el ->
+                val obj = el.jsonObject
+                obj["thought"]?.jsonPrimitive?.booleanOrNull != true &&
+                    !obj["text"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+            }?.jsonObject
+            nonThoughtPart?.get("text")?.jsonPrimitive?.contentOrNull
+                ?: parts.firstOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
         }.getOrNull()
     }
 
@@ -303,9 +336,10 @@ class GeminiDocumentCornerDetector {
                         add(buildJsonObject {
                             put(
                                 "text",
-                                "Upright image size: ${width}x${height}. " +
-                                    "Locate ONLY the 4 outermost corners of $modeHint (ignore bedsheets, tables, floor, hands). " +
-                                    "Return x (0..1000) and y (0..1000) for top_left, top_right, bottom_right, bottom_left."
+                                "Upright photo size: ${width}x${height}. " +
+                                    "Find ONLY the 4 outer edges/corners of $modeHint (ignore bedsheets, cloth, tables, floor, hands). " +
+                                    "Return integer coordinates in 0..1000 scale where x is horizontal (0=left..1000=right) " +
+                                    "and y is vertical (0=top..1000=bottom) for top_left, top_right, bottom_right, bottom_left."
                             )
                         })
                     })
@@ -313,6 +347,9 @@ class GeminiDocumentCornerDetector {
             })
             put("generationConfig", buildJsonObject {
                 put("temperature", 0.0)
+                put("thinkingConfig", buildJsonObject {
+                    put("thinkingBudget", 0)
+                })
                 put("responseMimeType", "application/json")
                 put("responseSchema", buildJsonObject {
                     put("type", "OBJECT")
@@ -336,7 +373,7 @@ class GeminiDocumentCornerDetector {
 
     private fun encodeBitmapBase64Jpeg(bitmap: Bitmap): String {
         val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out)
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 

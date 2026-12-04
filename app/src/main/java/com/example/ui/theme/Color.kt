@@ -66,3 +66,27 @@ val OnErrorContainerDark = Color(0xFFFFDAD6)
 val ScanLaserGlow = Color(0xFF22C55E)
 val HeroGradientStart = Color(0xFF0A694B)
 val HeroGradientEnd = Color(0xFF138A63)
+
+// Toolkit screen — crisp light canvas, high-contrast ink & subtle category accents
+val ToolsCanvasBackground = Color(0xFFF8F9FA)
+val ToolsCardSurface = Color(0xFFFFFFFF)
+val ToolsTextPrimary = Color(0xFF111827)
+val ToolsTextSecondary = Color(0xFF6B7280)
+val ToolsCardBorder = Color(0xFFE5E7EB)
+
+val ToolsScanIconTint = Color(0xFF0B6E4F)
+val ToolsScanIconBg = Color(0xFFE6F4EE)
+
+val ToolsImportIconTint = Color(0xFF1D4ED8)
+val ToolsImportIconBg = Color(0xFFEFF6FF)
+
+val ToolsConvertIconTint = Color(0xFFC2410C)
+val ToolsConvertIconBg = Color(0xFFFFF7ED)
+
+val ToolsEditIconTint = Color(0xFF6D28D9)
+val ToolsEditIconBg = Color(0xFFF5F3FF)
+
+val ToolsProBadgeBg = Color(0xFFFEF3C7)
+val ToolsProBadgeBorder = Color(0xFFF59E0B)
+val ToolsProBadgeText = Color(0xFF92400E)
+

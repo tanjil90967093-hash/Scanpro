@@ -212,6 +212,54 @@ object QuadGeometry {
     }
 
     /**
+     * Validates a candidate quad in true image pixel dimensions ([imageWidth] x [imageHeight]).
+     * Prevents false rejections when a tilted document sits on a tall portrait (e.g., 9:16 or 3:4) photo
+     * where normalized [0..1] geometry distorts angles and edge lengths.
+     */
+    fun validateDocumentQuadInPixels(
+        quad: QuadPoints,
+        imageWidth: Int,
+        imageHeight: Int,
+        minAreaFraction: Float = 0.04f,
+        maxAreaFraction: Float = 0.99f
+    ): Boolean {
+        val w = imageWidth.coerceAtLeast(1).toFloat()
+        val h = imageHeight.coerceAtLeast(1).toFloat()
+
+        val normPts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
+        val area = polygonArea(normPts)
+        if (area < minAreaFraction || area > maxAreaFraction) return false
+        if (!isConvexAndNonCrossing(normPts)) return false
+
+        val pxPts = normPts.map { NormalizedPoint(it.x * w, it.y * h) }
+        for (i in 0 until 4) {
+            val angleDeg = interiorAngleDegrees(
+                pxPts[(i + 3) % 4],
+                pxPts[i],
+                pxPts[(i + 1) % 4]
+            )
+            if (angleDeg < 34.0 || angleDeg > 146.0) return false
+        }
+
+        val minDim = min(w, h)
+        val topW = distance(pxPts[0], pxPts[1])
+        val bottomW = distance(pxPts[3], pxPts[2])
+        val leftH = distance(pxPts[0], pxPts[3])
+        val rightH = distance(pxPts[1], pxPts[2])
+
+        if (minOf(topW, bottomW, leftH, rightH) < minDim * 0.10f) return false
+
+        val widthRatio = min(topW, bottomW) / max(topW, bottomW).coerceAtLeast(1f)
+        val heightRatio = min(leftH, rightH) / max(leftH, rightH).coerceAtLeast(1f)
+        if (widthRatio < 0.30f || heightRatio < 0.30f) return false
+
+        val avgW = (topW + bottomW) * 0.5f
+        val avgH = (leftH + rightH) * 0.5f
+        val aspect = avgW / avgH.coerceAtLeast(1f)
+        return aspect in 0.20f..5.0f
+    }
+
+    /**
      * Permissive convexity check for manual corner adjustment so users can freely drag corners
      * anywhere in [0..1] without twisting the quad into a self-intersecting bowtie.
      */

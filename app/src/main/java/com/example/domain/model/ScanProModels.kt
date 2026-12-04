@@ -9,12 +9,32 @@ enum class ScanMode(val label: String, val aspectRatioHint: Float?) {
     RECEIPT("Receipt", 0.45f)
 }
 
+enum class CapturePreset(val label: String, val badge: String) {
+    STANDARD("Standard", ""),
+    BOOK("Book", "Book Mode"),
+    SLIDES("Slides", "Slides Mode"),
+    WHITEBOARD("Whiteboard", "Whiteboard Mode"),
+    TIMESTAMP("Timestamp", "Timestamp Mode")
+}
+
+enum class IdPhotoAspect(val label: String, val widthMm: Int, val heightMm: Int, val ratio: Float) {
+    PASSPORT_35X45("35 x 45 mm", 35, 45, 35f / 45f),
+    US_2X2("2 x 2 in", 51, 51, 1f),
+    ID_30X40("30 x 40 mm", 30, 40, 30f / 40f)
+}
+
+enum class PdfCompressionLevel(val label: String, val jpegQuality: Int, val maxWidthPx: Int, val subtitle: String) {
+    LOW("Low Compression", 82, 1600, "Best clarity, moderate savings"),
+    MEDIUM("Medium Compression", 60, 1200, "Balanced size & crisp text"),
+    HIGH("High Compression", 38, 920, "Smallest file size")
+}
+
 enum class ScanFilter(val label: String) {
     ORIGINAL("Original"),
-    AUTO_ENHANCE("Auto Enhance"),
+    AUTO_ENHANCE("Enhance"),
     MAGIC_COLOR("Magic Color"),
     GRAYSCALE("Grayscale"),
-    BLACK_AND_WHITE("Black & White")
+    BLACK_AND_WHITE("B&W")
 }
 
 enum class PdfPageSize(val label: String, val widthPoints: Int?, val heightPoints: Int?) {
@@ -94,7 +114,8 @@ data class DraftScanPage(
     val brightness: Float = 0f,
     val contrast: Float = 1.0f,
     val ocrText: String = "",
-    val scanMode: ScanMode = ScanMode.DOCUMENT
+    val scanMode: ScanMode = ScanMode.DOCUMENT,
+    val capturePreset: CapturePreset = CapturePreset.STANDARD
 )
 
 data class ScannedDocument(

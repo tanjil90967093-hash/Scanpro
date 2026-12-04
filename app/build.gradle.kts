@@ -134,6 +134,7 @@ dependencies {
   implementation(libs.mlkit.text.recognition.japanese)
   implementation(libs.mlkit.text.recognition.korean)
   implementation(libs.opencv)
+  implementation(libs.pdfbox.android)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
